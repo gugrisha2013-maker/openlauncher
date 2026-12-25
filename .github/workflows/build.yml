@@ -1,0 +1,38 @@
+name: build
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt pyinstaller
+      - run: pyinstaller --noconsole --onefile --clean --name OpenLauncher-${{ runner.os }} app.py
+      - if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          cd dist
+          zip -r OpenLauncher-macOS.zip OpenLauncher-macOS.app
+          rm -rf OpenLauncher-macOS.app OpenLauncher-macOS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: OpenLauncher-${{ runner.os }}
+          path: dist/*
+          if-no-files-found: error
+      - if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          fail_on_unmatched_files: true
