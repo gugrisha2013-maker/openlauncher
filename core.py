@@ -250,13 +250,43 @@ def loader_supports(loader: str, mc: str) -> bool:
 
 
 # ---------- установка игры ----------
+
+def _bundled_java(mc_version: str) -> str | None:
+    """Java, которую install_minecraft_version уже скачал в MC_DIR/runtime.
+    Установщикам загрузчиков нужна именно она: системной Java на машине может не быть,
+    а mod_loader.install по умолчанию зовёт просто "java" из PATH."""
+    try:
+        info = mll.runtime.get_version_runtime_information(mc_version, str(MC_DIR))
+    except Exception:
+        return None
+    if not info:
+        return None
+    return mll.runtime.get_executable_path(info["name"], str(MC_DIR))
+
+
+def _install_loader(loader_id: str, mc_version: str, loader_version: str | None = None,
+                    callback: dict | None = None, java: str | None = None) -> str:
+    try:
+        return mll.mod_loader.get_mod_loader(loader_id).install(
+            mc_version, str(MC_DIR), loader_version=loader_version,
+            callback=callback, java=java)
+    except subprocess.CalledProcessError as e:
+        # иначе пользователь видит только "returned non-zero exit status 1" без причины
+        out = e.output or e.stderr or b""
+        if isinstance(out, bytes):
+            out = out.decode("utf-8", "replace")
+        raise RuntimeError(f"Установщик {loader_id} завершился с кодом {e.returncode}:\n"
+                           + "\n".join(out.splitlines()[-15:])) from e
+
+
 def install_instance(inst: Instance, callback: dict | None = None) -> None:
     mll.install.install_minecraft_version(inst.mc_version, str(MC_DIR), callback=callback)
     if inst.loader == "Vanilla":
         inst.version_id = inst.mc_version
     else:
-        loader = mll.mod_loader.get_mod_loader(_LOADER_IDS[inst.loader])
-        inst.version_id = loader.install(inst.mc_version, str(MC_DIR), callback=callback)
+        java = inst.java_path or _bundled_java(inst.mc_version)
+        inst.version_id = _install_loader(_LOADER_IDS[inst.loader], inst.mc_version,
+                                          callback=callback, java=java)
     inst.save()
 
 
@@ -278,7 +308,13 @@ def launch(inst: Instance, nick: str) -> subprocess.Popen:
                     resolutionHeight=str(inst.height))
     if inst.server:
         host, _, port = inst.server.partition(":")
-        opts.update(server=host, port=port or "25565", quickPlayMultiplayer=inst.server)
+        # С 1.20 автозаход делается только через --quickPlayMultiplayer;
+        # старые --server/--port игра больше не понимает. До 1.20 — наоборот.
+        m = re.match(r"(\d+)\.(\d+)", inst.mc_version)
+        if m and (int(m.group(1)), int(m.group(2))) >= (1, 20):
+            opts["quickPlayMultiplayer"] = inst.server
+        else:
+            opts.update(server=host, port=port or "25565")
     cmd = mll.command.get_minecraft_command(inst.version_id, str(MC_DIR), opts)
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     return subprocess.Popen(cmd, cwd=inst.dir, stdout=subprocess.PIPE,
@@ -593,7 +629,19 @@ def import_mrpack(path: str, name: str | None = None, callback: dict | None = No
     info = mll.mrpack.get_mrpack_information(path)
     inst = Instance(unique_name(name or info["name"]), info["minecraftVersion"])
     inst.dir.mkdir(parents=True, exist_ok=True)
-    mll.mrpack.install_mrpack(path, str(MC_DIR), modpack_directory=str(inst.dir), callback=callback)
+    # Зависимости (игру и загрузчик) ставим сами, а не через install_mrpack:
+    # он зовёт установщик загрузчика без java=, и без системной Java всё падает.
+    mll.mrpack.install_mrpack(path, str(MC_DIR), modpack_directory=str(inst.dir), callback=callback,
+                              mrpack_install_options={"skipDependenciesInstall": True})
+    with zipfile.ZipFile(path) as z:
+        deps = json.loads(z.read("modrinth.index.json")).get("dependencies", {})
+    mll.install.install_minecraft_version(inst.mc_version, str(MC_DIR), callback=callback)
+    java = _bundled_java(inst.mc_version)
+    for key, loader_id in (("forge", "forge"), ("neoforge", "neoforge"),
+                           ("fabric-loader", "fabric"), ("quilt-loader", "quilt")):
+        if key in deps:
+            _install_loader(loader_id, inst.mc_version, loader_version=deps[key],
+                            callback=callback, java=java)
     inst.version_id = mll.mrpack.get_mrpack_launch_version(path)
     vid = inst.version_id.lower()
     inst.loader = next((l for k, l in (("neoforge", "NeoForge"), ("quilt", "Quilt"),
