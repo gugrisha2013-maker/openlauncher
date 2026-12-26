@@ -10,7 +10,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        include:
+          - os: windows-latest
+            sep: ";"
+            icon: "--icon assets/icon.ico"
+          - os: ubuntu-latest
+            sep: ":"
+            icon: ""
+          - os: macos-latest
+            sep: ":"
+            icon: ""
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -19,7 +28,17 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: pip install -r requirements.txt pyinstaller
-      - run: pyinstaller --noconsole --onefile --clean --name OpenLauncher-${{ runner.os }} app.py
+      - name: Офлайн-проверка (не блокирует сборку)
+        continue-on-error: true
+        shell: bash
+        run: QT_QPA_PLATFORM=offscreen python smoke_test.py
+      - name: Иконка для .exe
+        if: runner.os == 'Windows'
+        shell: bash
+        run: QT_QPA_PLATFORM=offscreen python make_icon.py
+      - name: Сборка
+        shell: bash
+        run: pyinstaller --noconsole --onefile --clean --name OpenLauncher-${{ runner.os }} ${{ matrix.icon }} --add-data "presets${{ matrix.sep }}presets" app.py
       - if: runner.os == 'macOS'
         shell: bash
         run: |
