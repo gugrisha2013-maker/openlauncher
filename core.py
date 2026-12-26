@@ -26,6 +26,76 @@ CONFIG = DATA_DIR / "config.json"
 LOADERS = ["Vanilla", "Fabric", "Quilt", "Forge", "NeoForge"]
 _LOADER_IDS = {"Fabric": "fabric", "Quilt": "quilt", "Forge": "forge", "NeoForge": "neoforge"}
 
+class Cancelled(Exception):
+    """Пользователь отменил операцию."""
+
+
+def resource_path(rel: str) -> Path:
+    """Путь к файлу проекта; работает и из PyInstaller-сборки."""
+    return Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / rel
+
+
+def friendly_error(e: BaseException) -> str:
+    """Короткое объяснение ошибки человеческим языком (подробности остаются в логе)."""
+    if isinstance(e, Cancelled):
+        return "Отменено"
+    if isinstance(e, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)):
+        return "Нет связи с сервером. Проверьте интернет и повторите."
+    if isinstance(e, requests.exceptions.HTTPError):
+        code = getattr(e.response, "status_code", "?")
+        if code == 429:
+            return "Сервер просит подождать. Повторите через минуту."
+        if code == 404:
+            return "Это не найдено на сервере (ошибка 404)."
+        return f"Сервер ответил ошибкой {code}. Попробуйте позже."
+    if isinstance(e, PermissionError):
+        return "Нет доступа к файлу. Закройте игру и проверьте, что антивирус не блокирует папку лаунчера."
+    if isinstance(e, OSError) and getattr(e, "errno", None) == 28:
+        return "Не хватает места на диске."
+    name, text = type(e).__name__, str(e)
+    if name in ("VersionNotFound", "UnsupportedVersion"):
+        return "Такая версия игры или загрузчика не найдена."
+    if isinstance(e, FileNotFoundError) and "java" in text.lower():
+        return "Не найдена Java. Очистите поле «Java» в настройках инстанса: лаунчер скачает её сам."
+    return text or name
+
+
+def total_ram_mb() -> int:
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            class _MS(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("sullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            st = _MS()
+            st.dwLength = ctypes.sizeof(_MS)
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st))
+            return int(st.ullTotalPhys // 1048576)
+        if sys.platform == "darwin":
+            return int(subprocess.check_output(["sysctl", "-n", "hw.memsize"]).strip()) // 1048576
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemTotal"):
+                    return int(line.split()[1]) // 1024
+    except Exception:
+        pass
+    return 8192
+
+
+def max_game_ram_mb() -> int:
+    """Потолок для игры: 75% памяти компьютера, кратно 512 МБ."""
+    return max(1024, int(total_ram_mb() * 0.75) // 512 * 512)
+
+
+def recommended_ram(loader: str = "Vanilla", mod_count: int = 0) -> int:
+    base = 2048 if loader == "Vanilla" and mod_count == 0 else (4096 if mod_count <= 60 else 6144)
+    return max(1024, min(base, max_game_ram_mb()))
+
+
 for _d in (MC_DIR, INST_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
@@ -162,9 +232,8 @@ def list_screenshots(inst: Instance, limit: int = 40) -> list[Path]:
 
 def get_news(limit: int = 20) -> list[dict]:
     entries = mll.news.get_minecraft_news()["entries"]
-    # minecraft-launcher-lib отдаёт date объектом datetime.date, а не строкой
-    entries.sort(key=lambda e: str(e["date"]), reverse=True)
-    return [{"title": e["title"], "text": e["text"], "date": str(e["date"])[:10],
+    entries.sort(key=lambda e: e["date"], reverse=True)
+    return [{"title": e["title"], "text": e["text"], "date": e["date"][:10],
              "category": e["category"], "link": e["readMoreLink"]} for e in entries[:limit]]
 
 
@@ -181,42 +250,13 @@ def loader_supports(loader: str, mc: str) -> bool:
 
 
 # ---------- установка игры ----------
-def _bundled_java(mc_version: str) -> str | None:
-    """Java, которую install_minecraft_version уже скачал в MC_DIR/runtime.
-    Установщикам загрузчиков нужна именно она: системной Java на машине может не быть,
-    а mod_loader.install по умолчанию зовёт просто "java" из PATH."""
-    try:
-        info = mll.runtime.get_version_runtime_information(mc_version, str(MC_DIR))
-    except Exception:
-        return None
-    if not info:
-        return None
-    return mll.runtime.get_executable_path(info["name"], str(MC_DIR))
-
-
-def _install_loader(loader_id: str, mc_version: str, loader_version: str | None = None,
-                    callback: dict | None = None, java: str | None = None) -> str:
-    try:
-        return mll.mod_loader.get_mod_loader(loader_id).install(
-            mc_version, str(MC_DIR), loader_version=loader_version,
-            callback=callback, java=java)
-    except subprocess.CalledProcessError as e:
-        # иначе пользователь видит только "returned non-zero exit status 1" без причины
-        out = e.output or e.stderr or b""
-        if isinstance(out, bytes):
-            out = out.decode("utf-8", "replace")
-        raise RuntimeError(f"Установщик {loader_id} завершился с кодом {e.returncode}:\n"
-                           + "\n".join(out.splitlines()[-15:])) from e
-
-
 def install_instance(inst: Instance, callback: dict | None = None) -> None:
     mll.install.install_minecraft_version(inst.mc_version, str(MC_DIR), callback=callback)
     if inst.loader == "Vanilla":
         inst.version_id = inst.mc_version
     else:
-        java = inst.java_path or _bundled_java(inst.mc_version)
-        inst.version_id = _install_loader(_LOADER_IDS[inst.loader], inst.mc_version,
-                                          callback=callback, java=java)
+        loader = mll.mod_loader.get_mod_loader(_LOADER_IDS[inst.loader])
+        inst.version_id = loader.install(inst.mc_version, str(MC_DIR), callback=callback)
     inst.save()
 
 
@@ -238,16 +278,7 @@ def launch(inst: Instance, nick: str) -> subprocess.Popen:
                     resolutionHeight=str(inst.height))
     if inst.server:
         host, _, port = inst.server.partition(":")
-        # С 1.20 автозаход делается только через --quickPlayMultiplayer;
-        # старые --server/--port игра больше не понимает. До 1.20 — наоборот.
-        m = re.match(r"(\d+)\.(\d+)", inst.mc_version)
-        snap = re.match(r"(\d+)w\d+", inst.mc_version)
-        modern = (tuple(map(int, m.groups())) >= (1, 20)) if m else \
-            bool(snap and int(snap.group(1)) >= 23)
-        if modern:
-            opts["quickPlayMultiplayer"] = inst.server
-        else:
-            opts.update(server=host, port=port or "25565")
+        opts.update(server=host, port=port or "25565", quickPlayMultiplayer=inst.server)
     cmd = mll.command.get_minecraft_command(inst.version_id, str(MC_DIR), opts)
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     return subprocess.Popen(cmd, cwd=inst.dir, stdout=subprocess.PIPE,
@@ -265,15 +296,19 @@ def kind_dir(inst: Instance, kind: str) -> Path:
 
 
 def search_projects(query: str, inst: Instance | None = None, kind: str = "mod",
-                    limit: int = 30, sort: str = "relevance") -> list[dict]:
+                    limit: int = 30, sort: str = "relevance", category: str | None = None,
+                    offset: int = 0) -> list[dict]:
     """kind: mod | resourcepack | shader | modpack."""
     facets = [[f"project_type:{kind}"]]
     if inst and kind != "modpack":
         facets.append([f"versions:{inst.mc_version}"])
         if kind == "mod" and inst.loader != "Vanilla":
             facets.append([f"categories:{inst.loader.lower()}"])
+    if category:
+        facets.append([f"categories:{category}"])
     r = _http.get(f"{API}/search", timeout=20, params={
-        "query": query, "limit": limit, "index": sort, "facets": json.dumps(facets)})
+        "query": query, "limit": limit, "index": sort, "offset": offset,
+        "facets": json.dumps(facets)})
     r.raise_for_status()
     return r.json()["hits"]
 
@@ -342,6 +377,12 @@ def install_mod(inst: Instance, project_id: str, title: str = "", kind: str = "m
         raise RuntimeError(f"Нет подходящей версии для {inst.mc_version}"
                            + (f" / {inst.loader}" if kind == "mod" else ""))
     f = next((x for x in ver["files"] if x.get("primary")), ver["files"][0])
+    canon = ver.get("project_id") or project_id      # по slug ставим, а храним настоящий id
+    if canon != project_id:
+        if canon in seen:
+            return []
+        seen.add(canon)
+        project_id = canon
 
     old = next((m for m in inst.mods if m["project_id"] == project_id), None)
     if old and old.get("version_id") == ver["id"] \
@@ -442,6 +483,104 @@ def update_all(inst: Instance, entries: list[dict]) -> list[str]:
     return names
 
 
+CATEGORIES = {
+    "mod": [("optimization", "Оптимизация"), ("utility", "Утилиты и интерфейс"),
+            ("worldgen", "Генерация мира"), ("technology", "Технологии"), ("magic", "Магия"),
+            ("adventure", "Приключения"), ("decoration", "Декор"), ("library", "Библиотеки")],
+    "resourcepack": [("vanilla-like", "Как в ванили"), ("realistic", "Реалистичные"),
+                     ("simplistic", "Простые"), ("fantasy", "Фэнтези")],
+    "shader": [("vanilla-like", "Ванильные"), ("semi-realistic", "Полуреалистичные"),
+               ("realistic", "Реалистичные"), ("fantasy", "Фэнтези"), ("cartoon", "Мультяшные")],
+    "modpack": [("adventure", "Приключения"), ("technology", "Технологии"), ("magic", "Магия"),
+                ("lightweight", "Лёгкие"), ("multiplayer", "Мультиплеер")],
+}
+SORTS = [("downloads", "Популярные"), ("relevance", "Релевантные"),
+         ("updated", "Недавно обновлённые"), ("newest", "Новые")]
+
+
+# ---------- встроенные пресеты (presets/*.json) ----------
+# Страховка: те же пресеты внутри кода, если папка presets не попала в сборку
+_BUILTIN_PRESETS = [{'order': 1, 'id': 'vanilla', 'name': 'Ваниль', 'desc': 'Чистый Minecraft последней релизной версии, без модов. Самый простой старт.', 'mc_version': 'latest', 'loader': 'Vanilla', 'mods': [], 'ram_mb': 2048, 'tags': ['Без модов']}, {'order': 2, 'id': 'optimization', 'name': 'Оптимизация', 'desc': 'Fabric + Sodium, Lithium, FerriteCore, EntityCulling и ModernFix. Больше FPS без изменения геймплея.', 'mc_version': 'latest', 'loader': 'Fabric', 'mods': ['sodium', 'lithium', 'ferrite-core', 'entityculling', 'modernfix'], 'ram_mb': 4096, 'tags': ['Рекомендуем', 'Больше FPS']}, {'order': 3, 'id': 'neoforge', 'name': 'NeoForge', 'desc': 'Чистый NeoForge под новейшую поддерживаемую версию игры. Основа для больших модов.', 'mc_version': 'latest', 'loader': 'NeoForge', 'mods': [], 'ram_mb': 4096, 'tags': ['Для модов']}, {'order': 4, 'id': 'lowend', 'name': 'Для слабого ПК', 'desc': 'Fabric + Sodium и Lithium, дальность прорисовки 6 чанков, без теней и частиц, лимит 60 FPS, экономная память.', 'mc_version': 'latest', 'loader': 'Fabric', 'mods': ['sodium', 'lithium'], 'ram_mb': 2048, 'jvm_args': '-XX:+UseG1GC -XX:MaxGCPauseMillis=100', 'options': {'renderDistance': 6, 'simulationDistance': 5, 'graphicsMode': 0, 'fancyGraphics': 'false', 'particles': 2, 'maxFps': 60, 'entityDistanceScaling': 0.5, 'biomeBlendRadius': 0, 'ao': 'false', 'entityShadows': 'false', 'mipmapLevels': 0}, 'tags': ['Мало памяти', 'Больше FPS']}, {'order': 5, 'id': 'classic-1122', 'name': 'Классика 1.12.2', 'desc': 'Ванильная 1.12.2, версия многих старых сборок и серверов. Java 8 подберётся сама.', 'mc_version': '1.12.2', 'loader': 'Vanilla', 'mods': [], 'ram_mb': 2048, 'tags': ['Старая версия']}, {'order': 6, 'id': 'classic-1165', 'name': 'Классика 1.16.5', 'desc': 'Ванильная 1.16.5, любимая версия для модов и серверов. Подходящая Java подберётся сама.', 'mc_version': '1.16.5', 'loader': 'Vanilla', 'mods': [], 'ram_mb': 3072, 'tags': ['Старая версия']}]
+
+
+def load_presets() -> list[dict]:
+    out = []
+    for p in sorted(resource_path("presets").glob("*.json")):
+        try:
+            out.append(json.loads(p.read_text("utf-8")))
+        except Exception:
+            pass
+    if not out:
+        out = [dict(p) for p in _BUILTIN_PRESETS]
+    return sorted(out, key=lambda x: x.get("order", 99))
+
+
+def resolve_preset_version(preset: dict) -> str:
+    """'latest' превращается в самую новую версию, под которую есть и загрузчик, и главный мод пресета."""
+    want = preset.get("mc_version", "latest")
+    if want != "latest":
+        return want
+    releases = minecraft_versions(False)          # новые первыми
+    loader = preset.get("loader", "Vanilla")
+    anchor = (preset.get("mods") or [None])[0]
+    if anchor:
+        try:
+            pr = _http.get(f"{API}/project/{anchor}", timeout=20).json()
+            supported = set(pr.get("game_versions", []))
+            for v in releases:
+                if v in supported and loader_supports(loader, v):
+                    return v
+        except Exception:
+            pass
+    for v in releases:
+        try:
+            if loader_supports(loader, v):
+                return v
+        except Exception:
+            break
+    return releases[0]
+
+
+def write_options(inst: Instance, opts: dict) -> None:
+    p = inst.dir / "options.txt"
+    if not p.exists():                            # настройки игрока не затираем
+        p.write_text("".join(f"{k}:{v}\n" for k, v in opts.items()), "utf-8")
+
+
+def create_from_preset(preset: dict, callback: dict | None = None, status=None,
+                       cancelled=None) -> tuple["Instance", list[str]]:
+    """Создаёт инстанс по пресету: версия, загрузчик, игра, моды. Возвращает (инстанс, не_поставились)."""
+    status = status or (lambda s: None)
+    cancelled = cancelled or (lambda: False)
+    status("Подбираю версию игры…")
+    mc = resolve_preset_version(preset)
+    loader = preset.get("loader", "Vanilla")
+    ram = min(preset.get("ram_mb") or recommended_ram(loader, len(preset.get("mods", []))),
+              max_game_ram_mb())
+    inst = Instance(unique_name(preset["name"]), mc, loader, ram_mb=ram,
+                    jvm_args=preset.get("jvm_args", ""))
+    inst.save()
+    failed: list[str] = []
+    try:
+        install_instance(inst, callback)
+        if preset.get("options"):
+            write_options(inst, preset["options"])
+        for slug in preset.get("mods", []):
+            if cancelled():
+                raise Cancelled()
+            status(f"Ставлю мод: {slug}")
+            try:
+                install_mod(inst, slug)
+            except Cancelled:
+                raise
+            except Exception:
+                failed.append(slug)
+    except BaseException:
+        delete_instance(inst)                     # не оставляем недоделанный инстанс
+        raise
+    return inst, failed
+
+
 # ---------- сборки Modrinth (.mrpack) ----------
 def unique_name(name: str) -> str:
     n, i = name, 2
@@ -454,19 +593,7 @@ def import_mrpack(path: str, name: str | None = None, callback: dict | None = No
     info = mll.mrpack.get_mrpack_information(path)
     inst = Instance(unique_name(name or info["name"]), info["minecraftVersion"])
     inst.dir.mkdir(parents=True, exist_ok=True)
-    # Зависимости (игру и загрузчик) ставим сами, а не через install_mrpack:
-    # он зовёт установщик загрузчика без java=, и без системной Java всё падает.
-    mll.mrpack.install_mrpack(path, str(MC_DIR), modpack_directory=str(inst.dir), callback=callback,
-                              mrpack_install_options={"skipDependenciesInstall": True})
-    with zipfile.ZipFile(path) as z:
-        deps = json.loads(z.read("modrinth.index.json")).get("dependencies", {})
-    mll.install.install_minecraft_version(inst.mc_version, str(MC_DIR), callback=callback)
-    java = _bundled_java(inst.mc_version)
-    for key, loader_id in (("forge", "forge"), ("neoforge", "neoforge"),
-                           ("fabric-loader", "fabric"), ("quilt-loader", "quilt")):
-        if key in deps:
-            _install_loader(loader_id, inst.mc_version, loader_version=deps[key],
-                            callback=callback, java=java)
+    mll.mrpack.install_mrpack(path, str(MC_DIR), modpack_directory=str(inst.dir), callback=callback)
     inst.version_id = mll.mrpack.get_mrpack_launch_version(path)
     vid = inst.version_id.lower()
     inst.loader = next((l for k, l in (("neoforge", "NeoForge"), ("quilt", "Quilt"),

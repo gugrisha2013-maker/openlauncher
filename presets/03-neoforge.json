@@ -1,0 +1,6 @@
+{
+  "order": 3, "id": "neoforge", "name": "NeoForge",
+  "desc": "Чистый NeoForge под новейшую поддерживаемую версию игры. Основа для больших модов.",
+  "mc_version": "latest", "loader": "NeoForge", "mods": [], "ram_mb": 4096,
+  "tags": ["Для модов"]
+}

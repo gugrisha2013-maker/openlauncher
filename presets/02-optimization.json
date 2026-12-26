@@ -1,0 +1,7 @@
+{
+  "order": 2, "id": "optimization", "name": "Оптимизация",
+  "desc": "Fabric + Sodium, Lithium, FerriteCore, EntityCulling и ModernFix. Больше FPS без изменения геймплея.",
+  "mc_version": "latest", "loader": "Fabric",
+  "mods": ["sodium", "lithium", "ferrite-core", "entityculling", "modernfix"],
+  "ram_mb": 4096, "tags": ["Рекомендуем", "Больше FPS"]
+}
