@@ -1,6 +1,15 @@
 {
-  "order": 1, "id": "vanilla", "name": "Ваниль",
+  "order": 1,
+  "name": "Ваниль",
   "desc": "Чистый Minecraft последней релизной версии, без модов. Самый простой старт.",
-  "mc_version": "latest", "loader": "Vanilla", "mods": [], "ram_mb": 2048,
-  "tags": ["Без модов"]
+  "mc_version": "latest",
+  "loaders": [
+    "Vanilla"
+  ],
+  "mods": [],
+  "ram_mb": 2048,
+  "tags": [
+    "Без модов"
+  ],
+  "id": "01-vanilla"
 }

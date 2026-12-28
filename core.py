@@ -1,5 +1,8 @@
 """Логика лаунчера: инстансы, установка игры и загрузчиков, моды Modrinth, запуск."""
 import hashlib
+import os
+import socket
+import struct
 import json
 import re
 import shlex
@@ -16,12 +19,14 @@ import minecraft_launcher_lib as mll
 import requests
 
 APP_NAME = "OpenLauncher"
-UA = f"{APP_NAME}/0.1 (personal project)"
+__version__ = "0.3.0"
+UA = f"{APP_NAME}/{__version__} (personal project)"
 
 DATA_DIR = Path.home() / ".openlauncher"
 MC_DIR = DATA_DIR / "minecraft"          # общие версии, библиотеки, ассеты
 INST_DIR = DATA_DIR / "instances"        # у каждого инстанса свои моды и настройки
 CONFIG = DATA_DIR / "config.json"
+ERROR_LOG = DATA_DIR / "launcher-errors.log"
 
 LOADERS = ["Vanilla", "Fabric", "Quilt", "Forge", "NeoForge"]
 _LOADER_IDS = {"Fabric": "fabric", "Quilt": "quilt", "Forge": "forge", "NeoForge": "neoforge"}
@@ -39,6 +44,8 @@ def friendly_error(e: BaseException) -> str:
     """Короткое объяснение ошибки человеческим языком (подробности остаются в логе)."""
     if isinstance(e, Cancelled):
         return "Отменено"
+    if isinstance(e, BadResponse):
+        return str(e) + " Попробуйте ещё раз чуть позже."
     if isinstance(e, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)):
         return "Нет связи с сервером. Проверьте интернет и повторите."
     if isinstance(e, requests.exceptions.HTTPError):
@@ -110,6 +117,8 @@ DEFAULTS = {
     "theme": "dark", "accent": "#2fa36b", "font_px": 13,
     "default_ram": 4096, "global_jvm": "", "launch_action": "nothing",
     "check_updates_on_open": False, "show_snapshots": False,
+    "update_check": True, "update_dismissed_until": 0, "achievements": [],
+    "servers": [], "events": [], "first_launch": 0, "sort_instances": "recent",
 }
 
 
@@ -155,6 +164,9 @@ class Instance:
     last_played: float = 0.0
     play_seconds: int = 0
     icon: str = ""                # имя файла иконки внутри папки инстанса
+    pinned: bool = False
+    launches: int = 0
+    created: float = 0.0
 
     @property
     def dir(self) -> Path:
@@ -178,10 +190,11 @@ def list_instances() -> list[Instance]:
     out = []
     for p in sorted(INST_DIR.glob("*/instance.json")):
         try:
-            out.append(Instance(**json.loads(p.read_text("utf-8"))))
+            data = json.loads(p.read_text("utf-8"))
+            out.append(Instance(**{k: v for k, v in data.items() if k in Instance.__dataclass_fields__}))
         except Exception:
             pass
-    return sorted(out, key=lambda i: (-i.last_played, i.name.lower()))
+    return sorted(out, key=lambda i: (not i.pinned, -i.last_played, i.name.lower()))
 
 
 def delete_instance(inst: Instance) -> None:
@@ -249,34 +262,28 @@ def loader_supports(loader: str, mc: str) -> bool:
     return mll.mod_loader.get_mod_loader(_LOADER_IDS[loader]).is_minecraft_version_supported(mc)
 
 
-# ---------- установка игры ----------
+def _mc_at_least(version: str, want: tuple) -> bool:
+    nums = []
+    for part in re.split(r"[^0-9]+", version):
+        if part:
+            nums.append(int(part))
+    return tuple(nums[:len(want)]) >= want
 
-def _bundled_java(mc_version: str) -> str | None:
-    """Java, которую install_minecraft_version уже скачал в MC_DIR/runtime.
-    Установщикам загрузчиков нужна именно она: системной Java на машине может не быть,
-    а mod_loader.install по умолчанию зовёт просто "java" из PATH."""
+
+# ---------- установка игры ----------
+def bundled_java(mc_version: str) -> str | None:
+    """Java, которую Mojang runtime уже скачал вместе с игрой; системная Java не нужна."""
     try:
         info = mll.runtime.get_version_runtime_information(mc_version, str(MC_DIR))
+        if info:
+            return mll.runtime.get_executable_path(info["name"], str(MC_DIR))
     except Exception:
-        return None
-    if not info:
-        return None
-    return mll.runtime.get_executable_path(info["name"], str(MC_DIR))
-
-
-def _install_loader(loader_id: str, mc_version: str, loader_version: str | None = None,
-                    callback: dict | None = None, java: str | None = None) -> str:
-    try:
-        return mll.mod_loader.get_mod_loader(loader_id).install(
-            mc_version, str(MC_DIR), loader_version=loader_version,
-            callback=callback, java=java)
-    except subprocess.CalledProcessError as e:
-        # иначе пользователь видит только "returned non-zero exit status 1" без причины
-        out = e.output or e.stderr or b""
-        if isinstance(out, bytes):
-            out = out.decode("utf-8", "replace")
-        raise RuntimeError(f"Установщик {loader_id} завершился с кодом {e.returncode}:\n"
-                           + "\n".join(out.splitlines()[-15:])) from e
+        pass
+    for name in mll.runtime.get_installed_jvm_runtimes(str(MC_DIR)):
+        path = mll.runtime.get_executable_path(name, str(MC_DIR))
+        if path:
+            return path
+    return None
 
 
 def install_instance(inst: Instance, callback: dict | None = None) -> None:
@@ -284,9 +291,9 @@ def install_instance(inst: Instance, callback: dict | None = None) -> None:
     if inst.loader == "Vanilla":
         inst.version_id = inst.mc_version
     else:
-        java = inst.java_path or _bundled_java(inst.mc_version)
-        inst.version_id = _install_loader(_LOADER_IDS[inst.loader], inst.mc_version,
-                                          callback=callback, java=java)
+        loader = mll.mod_loader.get_mod_loader(_LOADER_IDS[inst.loader])
+        java = inst.java_path or bundled_java(inst.mc_version)
+        inst.version_id = loader.install(inst.mc_version, str(MC_DIR), callback=callback, java=java)
     inst.save()
 
 
@@ -297,7 +304,7 @@ def launch(inst: Instance, nick: str) -> subprocess.Popen:
         "token": "0",
         "gameDirectory": str(inst.dir),
         "launcherName": APP_NAME,
-        "launcherVersion": "0.1",
+        "launcherVersion": __version__,
         "jvmArguments": [f"-Xmx{inst.ram_mb}M", "-Xms512M",
                          *shlex.split(load_config().get("global_jvm", "")), *shlex.split(inst.jvm_args)],
     }
@@ -308,10 +315,7 @@ def launch(inst: Instance, nick: str) -> subprocess.Popen:
                     resolutionHeight=str(inst.height))
     if inst.server:
         host, _, port = inst.server.partition(":")
-        # С 1.20 автозаход делается только через --quickPlayMultiplayer;
-        # старые --server/--port игра больше не понимает. До 1.20 — наоборот.
-        m = re.match(r"(\d+)\.(\d+)", inst.mc_version)
-        if m and (int(m.group(1)), int(m.group(2))) >= (1, 20):
+        if _mc_at_least(inst.mc_version, (1, 20)):
             opts["quickPlayMultiplayer"] = inst.server
         else:
             opts.update(server=host, port=port or "25565")
@@ -331,6 +335,33 @@ def kind_dir(inst: Instance, kind: str) -> Path:
     return inst.dir / KINDS[kind][0]
 
 
+class BadResponse(Exception):
+    """Сервер вернул не то, что мы ждали (пустой или битый ответ)."""
+
+
+def _s(v, default="") -> str:
+    return v if isinstance(v, str) else default
+
+
+def sanitize_hits(raw) -> list[dict]:
+    """Результаты поиска приводятся к безопасному виду: чужие данные не должны ронять интерфейс."""
+    if not isinstance(raw, list):
+        raise BadResponse("Каталог вернул неожиданный ответ.")
+    out = []
+    for h in raw:
+        if not isinstance(h, dict):
+            continue
+        pid, title = _s(h.get("project_id")), _s(h.get("title")).strip()
+        if not pid or not title:
+            continue
+        dl = h.get("downloads")
+        out.append({**h, "project_id": pid, "title": title, "slug": _s(h.get("slug")),
+                    "author": _s(h.get("author")), "description": _s(h.get("description")),
+                    "downloads": dl if isinstance(dl, int) and dl >= 0 else 0,
+                    "icon_url": _s(h.get("icon_url")) or None})
+    return out
+
+
 def search_projects(query: str, inst: Instance | None = None, kind: str = "mod",
                     limit: int = 30, sort: str = "relevance", category: str | None = None,
                     offset: int = 0) -> list[dict]:
@@ -346,7 +377,11 @@ def search_projects(query: str, inst: Instance | None = None, kind: str = "mod",
         "query": query, "limit": limit, "index": sort, "offset": offset,
         "facets": json.dumps(facets)})
     r.raise_for_status()
-    return r.json()["hits"]
+    try:
+        data = r.json()
+    except ValueError as e:
+        raise BadResponse("Каталог вернул нечитаемый ответ.") from e
+    return sanitize_hits(data.get("hits") if isinstance(data, dict) else None)
 
 
 def _version_params(inst: Instance, kind: str) -> dict:
@@ -363,7 +398,14 @@ def list_versions(project_id: str, inst: Instance, kind: str = "mod") -> list[di
     """Все подходящие под инстанс версии проекта, новые первыми."""
     r = _http.get(f"{API}/project/{project_id}/version", params=_version_params(inst, kind), timeout=20)
     r.raise_for_status()
-    return r.json()
+    try:
+        data = r.json()
+    except ValueError as e:
+        raise BadResponse("Сервер вернул нечитаемый список версий.") from e
+    if not isinstance(data, list):
+        raise BadResponse("Сервер вернул неожиданный список версий.")
+    # версия без файлов нам бесполезна
+    return [v for v in data if isinstance(v, dict) and v.get("id") and isinstance(v.get("files"), list) and v["files"]]
 
 
 def _best_version(project_id: str, inst: Instance, kind: str = "mod") -> dict | None:
@@ -407,6 +449,8 @@ def install_mod(inst: Instance, project_id: str, title: str = "", kind: str = "m
         r = _http.get(f"{API}/version/{version_id}", timeout=20)
         r.raise_for_status()
         ver = r.json()
+        if not isinstance(ver, dict) or not ver.get("files"):
+            raise BadResponse("У этой версии нет файлов для скачивания.")
     else:
         ver = _best_version(project_id, inst, kind)
     if not ver:
@@ -496,27 +540,111 @@ def list_installed(inst: Instance) -> list[dict]:
     return out
 
 
-def check_updates(inst: Instance) -> list[dict]:
-    found = []
-    for m in inst.mods:
+def plan_updates(inst: Instance) -> list[dict]:
+    """Что можно обновить под ТЕКУЩУЮ версию игры и загрузчик: [{'entry','ver','old','new'}]. Ничего не меняет."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(m):
         try:
             ver = _best_version(m["project_id"], inst, _entry_kind(m))
-        except requests.RequestException:
-            continue
+        except (requests.RequestException, BadResponse):
+            return None
         if ver and ver["id"] != m.get("version_id"):
-            found.append(m)
-    return found
+            return {"entry": m, "ver": ver, "old": m.get("version", ""), "new": ver.get("version_number", "?")}
+        return None
+
+    with ThreadPoolExecutor(6) as ex:
+        return [x for x in ex.map(one, list(inst.mods)) if x]
 
 
-def update_all(inst: Instance, entries: list[dict]) -> list[str]:
-    names = []
+def check_updates(inst: Instance) -> list[dict]:
+    return [p["entry"] for p in plan_updates(inst)]
+
+
+def apply_updates(inst: Instance, items: list[dict], status=None, cancelled=None) -> dict:
+    """Обновляет выбранное вместе с зависимостями. Перед этим бэкап миров. Старый файл удаляется только
+    после успешной загрузки нового (это делает install_mod), поэтому сбой не оставляет мод без файла."""
+    status = status or (lambda s: None)
+    cancelled = cancelled or (lambda: False)
     try:
-        backup_worlds(inst)  # страховка перед массовым обновлением
+        backup_worlds(inst)
     except Exception:
         pass
-    for m in list(entries):
-        names += install_mod(inst, m["project_id"], m["title"], _entry_kind(m), with_deps=False)
-    return names
+    report = {"updated": [], "failed": []}
+    for it in items:
+        if cancelled():
+            raise Cancelled()
+        m = it["entry"]
+        status(f"Обновляю: {m['title']}")
+        try:
+            install_mod(inst, m["project_id"], m["title"], _entry_kind(m), with_deps=True, version_id=it["ver"]["id"])
+            report["updated"].append((m["title"], it.get("old", ""), it.get("new", "")))
+        except Cancelled:
+            raise
+        except Exception as e:
+            report["failed"].append((m["title"], friendly_error(e)))
+    return report
+
+
+def plan_version_change(inst: Instance, mc: str, loader: str) -> dict:
+    """Что станет с установленным при смене версии/загрузчика. Ничего не меняет, только спрашивает каталог."""
+    from concurrent.futures import ThreadPoolExecutor
+    tmp = Instance(**{**asdict(inst), "mc_version": mc, "loader": loader})
+
+    def one(m):
+        return m, _best_version(m["project_id"], tmp, _entry_kind(m))   # сетевые ошибки прерывают план
+
+    with ThreadPoolExecutor(6) as ex:
+        res = list(ex.map(one, list(inst.mods)))
+    return {"mc": mc, "loader": loader, "from": (inst.mc_version, inst.loader),
+            "ok": [(m, v) for m, v in res if v], "missing": [m for m, v in res if not v],
+            "untracked": [e["filename"] for e in list_installed(inst) if not e["tracked"] and e["kind"] == "mod"]}
+
+
+def apply_version_change(inst: Instance, plan: dict, actions: dict | None = None, callback=None, status=None,
+                         cancelled=None, backup: bool = True) -> dict:
+    """Меняет версию игры и загрузчик, переносит моды. actions: {project_id: 'disable'|'delete'} для тех, что не
+    переносятся (по умолчанию выключаются), '__untracked__': 'disable' выключает ещё и ручные файлы.
+    Порядок безопасный: бэкап, затем игра (при сбое инстанс не тронут), затем моды."""
+    status = status or (lambda s: None)
+    cancelled = cancelled or (lambda: False)
+    actions = actions or {}
+    if backup:
+        status("Делаю бэкап миров…")
+        backup_worlds(inst, keep=20)
+    if cancelled():
+        raise Cancelled()
+    new = Instance(**{**asdict(inst), "mc_version": plan["mc"], "loader": plan["loader"], "version_id": ""})
+    status("Устанавливаю игру…")
+    install_instance(new, callback)                      # при ошибке или отмене inst остаётся прежним
+    report = {"updated": [], "disabled": [], "deleted": [], "failed": [], "untracked": list(plan["untracked"])}
+    moved = set()
+    for m, ver in plan["ok"]:
+        status(f"Переношу: {m['title']}")
+        try:
+            install_mod(new, m["project_id"], m["title"], _entry_kind(m), with_deps=True, version_id=ver["id"])
+            moved.add(m["project_id"])
+            report["updated"].append((m["title"], m.get("version", ""), ver.get("version_number", "?")))
+        except Exception as e:
+            report["failed"].append((m["title"], friendly_error(e)))
+    for m in [x for x in list(new.mods) if x["project_id"] not in moved]:   # не перенеслись: ни один старый мод не остаётся включённым
+        kind, fn = _entry_kind(m), m["filename"]
+        if actions.get(m["project_id"]) == "delete":
+            remove_entry(new, kind, fn)
+            report["deleted"].append(m["title"])
+        else:
+            p = kind_dir(new, kind) / fn
+            if p.exists():
+                toggle_entry(new, kind, fn)
+            report["disabled"].append(m["title"])
+    if actions.get("__untracked__") == "disable":
+        for e in list_installed(new):
+            if not e["tracked"] and e["kind"] == "mod" and e["enabled"]:
+                toggle_entry(new, "mod", e["filename"])
+    new.save()
+    for f in ("mc_version", "loader", "version_id", "mods"):
+        setattr(inst, f, getattr(new, f))
+    return report
 
 
 CATEGORIES = {
@@ -535,8 +663,19 @@ SORTS = [("downloads", "Популярные"), ("relevance", "Релевант�
 
 
 # ---------- встроенные пресеты (presets/*.json) ----------
-# Страховка: те же пресеты внутри кода, если папка presets не попала в сборку
-_BUILTIN_PRESETS = [{'order': 1, 'id': 'vanilla', 'name': 'Ваниль', 'desc': 'Чистый Minecraft последней релизной версии, без модов. Самый простой старт.', 'mc_version': 'latest', 'loader': 'Vanilla', 'mods': [], 'ram_mb': 2048, 'tags': ['Без модов']}, {'order': 2, 'id': 'optimization', 'name': 'Оптимизация', 'desc': 'Fabric + Sodium, Lithium, FerriteCore, EntityCulling и ModernFix. Больше FPS без изменения геймплея.', 'mc_version': 'latest', 'loader': 'Fabric', 'mods': ['sodium', 'lithium', 'ferrite-core', 'entityculling', 'modernfix'], 'ram_mb': 4096, 'tags': ['Рекомендуем', 'Больше FPS']}, {'order': 3, 'id': 'neoforge', 'name': 'NeoForge', 'desc': 'Чистый NeoForge под новейшую поддерживаемую версию игры. Основа для больших модов.', 'mc_version': 'latest', 'loader': 'NeoForge', 'mods': [], 'ram_mb': 4096, 'tags': ['Для модов']}, {'order': 4, 'id': 'lowend', 'name': 'Для слабого ПК', 'desc': 'Fabric + Sodium и Lithium, дальность прорисовки 6 чанков, без теней и частиц, лимит 60 FPS, экономная память.', 'mc_version': 'latest', 'loader': 'Fabric', 'mods': ['sodium', 'lithium'], 'ram_mb': 2048, 'jvm_args': '-XX:+UseG1GC -XX:MaxGCPauseMillis=100', 'options': {'renderDistance': 6, 'simulationDistance': 5, 'graphicsMode': 0, 'fancyGraphics': 'false', 'particles': 2, 'maxFps': 60, 'entityDistanceScaling': 0.5, 'biomeBlendRadius': 0, 'ao': 'false', 'entityShadows': 'false', 'mipmapLevels': 0}, 'tags': ['Мало памяти', 'Больше FPS']}, {'order': 5, 'id': 'classic-1122', 'name': 'Классика 1.12.2', 'desc': 'Ванильная 1.12.2, версия многих старых сборок и серверов. Java 8 подберётся сама.', 'mc_version': '1.12.2', 'loader': 'Vanilla', 'mods': [], 'ram_mb': 2048, 'tags': ['Старая версия']}, {'order': 6, 'id': 'classic-1165', 'name': 'Классика 1.16.5', 'desc': 'Ванильная 1.16.5, любимая версия для модов и серверов. Подходящая Java подберётся сама.', 'mc_version': '1.16.5', 'loader': 'Vanilla', 'mods': [], 'ram_mb': 3072, 'tags': ['Старая версия']}]
+# Известные несовместимые пары: в пресеты их вместе класть нельзя (проверяет smoke_test).
+CONFLICTS = [
+    {"sodium", "optifine"}, {"sodium", "embeddium"}, {"sodium", "rubidium"}, {"embeddium", "rubidium"},
+    {"iris", "oculus"}, {"lithium", "canary"}, {"lithium", "radium"},
+    {"jei", "emi"}, {"jei", "roughly-enough-items"}, {"emi", "roughly-enough-items"},
+    {"xaeros-minimap", "journeymap"}, {"xaeros-minimap", "voxelmap"}, {"journeymap", "voxelmap"},
+    {"starlight", "phosphor"},
+]
+
+
+def find_conflicts(slugs) -> list[tuple[str, str]]:
+    have = set(slugs)
+    return [tuple(sorted(pair)) for pair in CONFLICTS if pair <= have]
 
 
 def load_presets() -> list[dict]:
@@ -546,35 +685,111 @@ def load_presets() -> list[dict]:
             out.append(json.loads(p.read_text("utf-8")))
         except Exception:
             pass
-    if not out:
-        out = [dict(p) for p in _BUILTIN_PRESETS]
     return sorted(out, key=lambda x: x.get("order", 99))
 
 
-def resolve_preset_version(preset: dict) -> str:
-    """'latest' превращается в самую новую версию, под которую есть и загрузчик, и главный мод пресета."""
-    want = preset.get("mc_version", "latest")
+def preset_loaders(p: dict) -> list[str]:
+    return list(p.get("loaders") or [p.get("loader", "Vanilla")])
+
+
+def preset_entries(p: dict, loader: str) -> list[dict]:
+    """Всё, что ставит пресет под выбранный загрузчик: [{'slug','alt':[...],'kind'}]."""
+    raw = [("mod", m) for m in p.get("mods", [])]
+    raw += [("mod", m) for m in (p.get("mods_by_loader") or {}).get(loader, [])]
+    raw += [("shader", m) for m in p.get("shaders", [])]
+    raw += [("resourcepack", m) for m in p.get("resourcepacks", [])]
+    seen, out = set(), []
+    for kind, m in raw:
+        d = {"slug": m, "alt": []} if isinstance(m, str) else {"slug": m["slug"], "alt": list(m.get("alt", []))}
+        if d["slug"] in seen:
+            continue
+        seen.add(d["slug"])
+        out.append({**d, "kind": kind})
+    return out
+
+
+def preset_mod_count(p: dict, loader: str | None = None) -> int:
+    loader = loader or preset_loaders(p)[0]
+    return sum(1 for e in preset_entries(p, loader) if e["kind"] == "mod")
+
+
+def project_coverage(slugs) -> dict:
+    """Одним-двумя запросами узнаёт, существуют ли проекты и под какие версии/загрузчики они есть.
+    Возвращает {slug_или_id: {'game_versions': set, 'loaders': set}}; нет ключа = проекта не существует."""
+    cov: dict = {}
+    slugs = list(dict.fromkeys(slugs))
+    for i in range(0, len(slugs), 40):
+        chunk = slugs[i:i + 40]
+        r = _http.get(f"{API}/projects", params={"ids": json.dumps(chunk)}, timeout=20)
+        r.raise_for_status()
+        data = r.json()
+        if not isinstance(data, list):
+            raise BadResponse("Сервер вернул неожиданный ответ при проверке модов.")
+        for pr in data:
+            if not isinstance(pr, dict):
+                continue
+            info = {"game_versions": set(pr.get("game_versions") or []), "loaders": set(pr.get("loaders") or []),
+                    "title": pr.get("title", "")}
+            for key in (pr.get("slug"), pr.get("id")):
+                if key:
+                    cov[key] = info
+    return cov
+
+
+def _supports(info: dict | None, kind: str, mc: str, loader: str) -> bool:
+    if not info or mc not in info["game_versions"]:
+        return False
+    if kind == "mod" and loader != "Vanilla":
+        want = {loader.lower()} | ({"fabric"} if loader == "Quilt" else set())
+        return bool(want & info["loaders"])
+    return True
+
+
+def check_preset(p: dict, mc: str, loader: str, coverage: dict) -> dict:
+    """{'found': [(entry, подходящий_slug)], 'missing': [entry]} для пары версия+загрузчик."""
+    found, missing = [], []
+    for e in preset_entries(p, loader):
+        for slug in [e["slug"], *e["alt"]]:
+            if _supports(coverage.get(slug), e["kind"], mc, loader):
+                found.append((e, slug))
+                break
+        else:
+            missing.append(e)
+    return {"found": found, "missing": missing}
+
+
+def preset_coverage(p: dict, loader: str) -> dict:
+    slugs = [s for e in preset_entries(p, loader) for s in (e["slug"], *e["alt"])]
+    return project_coverage(slugs) if slugs else {}
+
+
+def resolve_preset_version(p: dict, loader: str | None = None, coverage: dict | None = None) -> str:
+    """Новейшая версия, под которую собирается ВЕСЬ пресет; если такой нет, версия с наибольшим покрытием."""
+    want = p.get("mc_version", "latest")
     if want != "latest":
         return want
-    releases = minecraft_versions(False)          # новые первыми
-    loader = preset.get("loader", "Vanilla")
-    anchor = (preset.get("mods") or [None])[0]
-    if anchor:
-        try:
-            pr = _http.get(f"{API}/project/{anchor}", timeout=20).json()
-            supported = set(pr.get("game_versions", []))
-            for v in releases:
-                if v in supported and loader_supports(loader, v):
-                    return v
-        except Exception:
-            pass
+    loader = loader or preset_loaders(p)[0]
+    releases = minecraft_versions(False)[:48]                # новые первыми; большие сборки живут на старых версиях
+    cands = []
     for v in releases:
         try:
             if loader_supports(loader, v):
-                return v
+                cands.append(v)
         except Exception:
             break
-    return releases[0]
+    if not cands:
+        return releases[0]
+    if not preset_entries(p, loader):
+        return cands[0]
+    cov = coverage if coverage is not None else preset_coverage(p, loader)
+    best, best_n = cands[0], -1
+    for v in cands:
+        n = len(check_preset(p, v, loader, cov)["found"])
+        if n > best_n:
+            best, best_n = v, n
+        if not check_preset(p, v, loader, cov)["missing"]:
+            return v
+    return best
 
 
 def write_options(inst: Instance, opts: dict) -> None:
@@ -583,34 +798,41 @@ def write_options(inst: Instance, opts: dict) -> None:
         p.write_text("".join(f"{k}:{v}\n" for k, v in opts.items()), "utf-8")
 
 
-def create_from_preset(preset: dict, callback: dict | None = None, status=None,
-                       cancelled=None) -> tuple["Instance", list[str]]:
-    """Создаёт инстанс по пресету: версия, загрузчик, игра, моды. Возвращает (инстанс, не_поставились)."""
+def create_from_preset(preset: dict, callback: dict | None = None, status=None, cancelled=None, *,
+                       mc: str | None = None, loader: str | None = None, name: str | None = None,
+                       ram: int | None = None, precheck: dict | None = None) -> tuple["Instance", list[str]]:
+    """Создаёт инстанс по пресету. Ставит только то, что реально есть под версию и загрузчик.
+    Возвращает (инстанс, не_поставилось): названия модов, которых нет под эту версию, и те, что не скачались."""
     status = status or (lambda s: None)
     cancelled = cancelled or (lambda: False)
-    status("Подбираю версию игры…")
-    mc = resolve_preset_version(preset)
-    loader = preset.get("loader", "Vanilla")
-    ram = min(preset.get("ram_mb") or recommended_ram(loader, len(preset.get("mods", []))),
-              max_game_ram_mb())
-    inst = Instance(unique_name(preset["name"]), mc, loader, ram_mb=ram,
+    loader = loader or preset_loaders(preset)[0]
+    status("Проверяю моды в каталоге…")
+    entries = preset_entries(preset, loader)
+    if precheck is None and entries:
+        cov = preset_coverage(preset, loader)
+        mc = mc or resolve_preset_version(preset, loader, cov)
+        precheck = check_preset(preset, mc, loader, cov)
+    mc = mc or resolve_preset_version(preset, loader)
+    precheck = precheck or {"found": [], "missing": []}
+    ram = min(ram or preset.get("ram_mb") or recommended_ram(loader, len(entries)), max_game_ram_mb())
+    inst = Instance(unique_name(name or preset["name"]), mc, loader, ram_mb=ram,
                     jvm_args=preset.get("jvm_args", ""))
     inst.save()
-    failed: list[str] = []
+    failed: list[str] = [e["slug"] for e in precheck["missing"]]
     try:
         install_instance(inst, callback)
         if preset.get("options"):
             write_options(inst, preset["options"])
-        for slug in preset.get("mods", []):
+        for e, slug in precheck["found"]:
             if cancelled():
                 raise Cancelled()
-            status(f"Ставлю мод: {slug}")
+            status(f"Ставлю: {slug}")
             try:
-                install_mod(inst, slug)
+                install_mod(inst, slug, kind=e["kind"])
             except Cancelled:
                 raise
             except Exception:
-                failed.append(slug)
+                failed.append(e["slug"])
     except BaseException:
         delete_instance(inst)                     # не оставляем недоделанный инстанс
         raise
@@ -629,19 +851,7 @@ def import_mrpack(path: str, name: str | None = None, callback: dict | None = No
     info = mll.mrpack.get_mrpack_information(path)
     inst = Instance(unique_name(name or info["name"]), info["minecraftVersion"])
     inst.dir.mkdir(parents=True, exist_ok=True)
-    # Зависимости (игру и загрузчик) ставим сами, а не через install_mrpack:
-    # он зовёт установщик загрузчика без java=, и без системной Java всё падает.
-    mll.mrpack.install_mrpack(path, str(MC_DIR), modpack_directory=str(inst.dir), callback=callback,
-                              mrpack_install_options={"skipDependenciesInstall": True})
-    with zipfile.ZipFile(path) as z:
-        deps = json.loads(z.read("modrinth.index.json")).get("dependencies", {})
-    mll.install.install_minecraft_version(inst.mc_version, str(MC_DIR), callback=callback)
-    java = _bundled_java(inst.mc_version)
-    for key, loader_id in (("forge", "forge"), ("neoforge", "neoforge"),
-                           ("fabric-loader", "fabric"), ("quilt-loader", "quilt")):
-        if key in deps:
-            _install_loader(loader_id, inst.mc_version, loader_version=deps[key],
-                            callback=callback, java=java)
+    mll.mrpack.install_mrpack(path, str(MC_DIR), modpack_directory=str(inst.dir), callback=callback)
     inst.version_id = mll.mrpack.get_mrpack_launch_version(path)
     vid = inst.version_id.lower()
     inst.loader = next((l for k, l in (("neoforge", "NeoForge"), ("quilt", "Quilt"),
@@ -820,3 +1030,281 @@ _HINTS = [
 
 def diagnose(text: str) -> str:
     return "\n".join("• " + hint for key, hint in _HINTS if key in text)
+
+
+# ---------- импорт из других лаунчеров ----------
+_IMPORT_DIRS = ("mods", "config", "saves", "resourcepacks", "shaderpacks", "kubejs", "scripts")
+_IMPORT_FILES = ("options.txt", "optionsof.txt", "servers.dat", "usercache.json")
+
+
+def _dir_size(path: Path) -> int:
+    total = 0
+    for f in path.rglob("*"):
+        try:
+            if f.is_file():
+                total += f.stat().st_size
+        except OSError:
+            pass
+    return total
+
+
+def _loader_from_text(text: str) -> str:
+    t = text.lower()
+    for key, name in (("neoforge", "NeoForge"), ("quilt", "Quilt"), ("fabric", "Fabric"), ("forge", "Forge")):
+        if key in t:
+            return name
+    return "Vanilla"
+
+
+def describe_import_folder(path: str | Path) -> dict | None:
+    """Опознаёт папку сборки CurseForge / Prism / MultiMC / Modrinth App / .minecraft / TLauncher."""
+    path = Path(path)
+    if not path.is_dir():
+        return None
+    game = path / ".minecraft" if (path / ".minecraft").is_dir() else path
+    name, mc, loader, source = path.name, "", "Vanilla", "папка"
+    mmc = path / "mmc-pack.json"
+    cf = path / "minecraftinstance.json"
+    if mmc.exists():
+        source = "Prism / MultiMC"
+        try:
+            comps = json.loads(mmc.read_text("utf-8")).get("components", [])
+            for c in comps:
+                uid = str(c.get("uid", ""))
+                if uid == "net.minecraft":
+                    mc = str(c.get("version", ""))
+                loader = _loader_from_text(uid) if _loader_from_text(uid) != "Vanilla" else loader
+        except Exception:
+            pass
+        cfg = path / "instance.cfg"
+        if cfg.exists():
+            for line in cfg.read_text("utf-8", "replace").splitlines():
+                if line.startswith("name="):
+                    name = line[5:].strip() or name
+    elif cf.exists():
+        source = "CurseForge"
+        try:
+            data = json.loads(cf.read_text("utf-8"))
+            name = data.get("name") or name
+            mc = str(data.get("gameVersion") or "")
+            loader = _loader_from_text(str(data.get("baseModLoader", {}).get("name", "")))
+        except Exception:
+            pass
+    elif (game / "mods").is_dir() or (game / "saves").is_dir() or (game / "versions").is_dir():
+        source = "Modrinth App" if "modrinth" in str(path).lower() else ".minecraft / TLauncher"
+        versions = game / "versions"
+        if versions.is_dir():
+            cands = sorted((d.name for d in versions.iterdir() if d.is_dir()), reverse=True)
+            for cand in cands:
+                m = re.search(r"\d+\.\d+(?:\.\d+)?", cand)
+                if m:
+                    mc, loader = m.group(0), _loader_from_text(cand)
+                    break
+    else:
+        return None
+    mods = len(list((game / "mods").glob("*.jar*"))) if (game / "mods").is_dir() else 0
+    return {"path": str(path), "game_dir": str(game), "name": name, "mc_version": mc or "1.21.1",
+            "loader": loader, "mods": mods, "size": _dir_size(game), "source": source}
+
+
+def find_import_candidates(roots: list[str | Path] | None = None) -> list[dict]:
+    home = Path.home()
+    if roots is None:
+        roots = [home / "curseforge" / "minecraft" / "Instances",
+                 home / "AppData" / "Roaming" / "PrismLauncher" / "instances",
+                 home / "AppData" / "Roaming" / "ModrinthApp" / "profiles",
+                 home / "AppData" / "Roaming" / ".minecraft",
+                 home / ".local" / "share" / "PrismLauncher" / "instances",
+                 home / ".minecraft"]
+    out, seen = [], set()
+    for root in roots:
+        root = Path(root)
+        if not root.is_dir():
+            continue
+        cands = [root] if describe_import_folder(root) and root.name == ".minecraft" else \
+            [d for d in sorted(root.iterdir()) if d.is_dir()]
+        for cand in cands:
+            info = describe_import_folder(cand)
+            if info and info["path"] not in seen:
+                seen.add(info["path"])
+                out.append(info)
+    return out
+
+
+def import_instance_folder(info: dict, status=None, cancelled=None) -> Instance:
+    """Копирует сборку в новый инстанс; исходная папка не трогается."""
+    status = status or (lambda s: None)
+    cancelled = cancelled or (lambda: False)
+    game = Path(info["game_dir"])
+    inst = Instance(unique_name(info["name"]), info["mc_version"], info["loader"],
+                    ram_mb=recommended_ram(info["loader"], info.get("mods", 0)), created=time.time())
+    inst.save()
+    try:
+        for name in _IMPORT_DIRS:
+            src = game / name
+            if src.is_dir():
+                if cancelled():
+                    raise Cancelled()
+                status(f"Копирую {name}…")
+                shutil.copytree(src, inst.dir / name, dirs_exist_ok=True)
+        for name in _IMPORT_FILES:
+            src = game / name
+            if src.is_file():
+                shutil.copy2(src, inst.dir / name)
+    except BaseException:
+        delete_instance(inst)
+        raise
+    inst.save()
+    return inst
+
+
+# ---------- автообновление лаунчера (GitHub Releases) ----------
+RELEASES_API = "https://api.github.com/repos/gugrisha2013-maker/openlauncher/releases/latest"
+
+
+def _version_tuple(v: str) -> tuple:
+    return tuple(int(x) for x in re.findall(r"\d+", v)[:3]) or (0,)
+
+
+def parse_release(data: dict) -> dict | None:
+    tag = str(data.get("tag_name") or "")
+    if _version_tuple(tag) <= _version_tuple(__version__):
+        return None
+    asset = next((a for a in data.get("assets", [])
+                  if str(a.get("name", "")).lower().endswith(".exe")), None)
+    return {"version": tag.lstrip("v"), "url": data.get("html_url", ""),
+            "asset_url": (asset or {}).get("browser_download_url", ""),
+            "asset_name": (asset or {}).get("name", ""), "size": (asset or {}).get("size", 0)}
+
+
+def check_launcher_update() -> dict | None:
+    """Тихо возвращает None без интернета или если обновлений нет."""
+    try:
+        r = _http.get(RELEASES_API, timeout=8)
+        r.raise_for_status()
+        return parse_release(r.json())
+    except Exception:
+        return None
+
+
+def download_launcher_update(info: dict, dest_dir: str | Path | None = None) -> Path:
+    dest = Path(dest_dir or DATA_DIR) / (info["asset_name"] or "OpenLauncher-update.exe")
+    _download(info["asset_url"], dest)
+    if info.get("size") and dest.stat().st_size != info["size"]:
+        dest.unlink(missing_ok=True)
+        raise BadResponse("Скачанный файл обновления повреждён (размер не совпал).")
+    return dest
+
+
+# ---------- серверы: Server List Ping ----------
+def _varint(n: int) -> bytes:
+    out = b""
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        out += bytes([b | (0x80 if n else 0)])
+        if not n:
+            return out
+
+
+def _read_varint(sock: socket.socket) -> int:
+    value = shift = 0
+    while True:
+        chunk = sock.recv(1)
+        if not chunk:
+            raise ConnectionError("сервер закрыл соединение")
+        value |= (chunk[0] & 0x7F) << shift
+        if not chunk[0] & 0x80:
+            return value
+        shift += 7
+
+
+def parse_server_status(data: dict, latency_ms: int) -> dict:
+    desc = data.get("description", "")
+    if isinstance(desc, dict):
+        desc = desc.get("text", "") + "".join(
+            str(x.get("text", "")) for x in desc.get("extra", []) if isinstance(x, dict))
+    desc = re.sub(r"§.", "", str(desc))
+    players = data.get("players") or {}
+    return {"online": True, "motd": desc.strip(), "players": players.get("online", 0),
+            "max": players.get("max", 0), "version": (data.get("version") or {}).get("name", ""),
+            "latency_ms": latency_ms}
+
+
+def ping_server(address: str, timeout: float = 4.0) -> dict:
+    host, _, port_s = address.partition(":")
+    port = int(port_s or 25565)
+    started = time.time()
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        handshake = b"\x00" + _varint(767) + _varint(len(host.encode())) + host.encode() \
+            + struct.pack(">H", port) + _varint(1)
+        sock.sendall(_varint(len(handshake)) + handshake + b"\x01\x00")
+        _read_varint(sock)          # длина пакета
+        _read_varint(sock)          # id пакета
+        length = _read_varint(sock)
+        raw = b""
+        while len(raw) < length:
+            chunk = sock.recv(min(65536, length - len(raw)))
+            if not chunk:
+                break
+            raw += chunk
+    return parse_server_status(json.loads(raw.decode("utf-8", "replace")),
+                               int((time.time() - started) * 1000))
+
+
+# ---------- профиль, достижения, лента событий ----------
+ACHIEVEMENTS = [
+    ("first_launch", "Первый запуск", "Запустить игру первый раз"),
+    ("ten_hours", "10 часов в игре", "Наиграть суммарно 10 часов"),
+    ("big_pack", "Большая сборка", "Сборка из 30 и более модов"),
+    ("imported", "Переезд", "Импортировать сборку из другого лаунчера"),
+    ("five_instances", "Коллекционер", "Иметь 5 инстансов"),
+    ("preset", "Готовое решение", "Создать инстанс из пресета"),
+]
+
+
+def profile_stats(instances: list[Instance] | None = None) -> dict:
+    instances = instances if instances is not None else list_instances()
+    total = sum(i.play_seconds for i in instances)
+    favourite = max(instances, key=lambda i: i.play_seconds, default=None)
+    return {"instances": len(instances), "play_seconds": total,
+            "launches": sum(i.launches for i in instances),
+            "favourite": favourite.name if favourite and favourite.play_seconds else "",
+            "mods": sum(len(list_installed(i)) for i in instances)}
+
+
+def earned_achievements(cfg: dict, instances: list[Instance] | None = None) -> list[str]:
+    instances = instances if instances is not None else list_instances()
+    stats = profile_stats(instances)
+    earned = set(cfg.get("achievements") or [])
+    if stats["launches"] >= 1:
+        earned.add("first_launch")
+    if stats["play_seconds"] >= 10 * 3600:
+        earned.add("ten_hours")
+    if any(len(list_installed(i)) >= 30 for i in instances):
+        earned.add("big_pack")
+    if len(instances) >= 5:
+        earned.add("five_instances")
+    return sorted(earned)
+
+
+def log_event(cfg: dict, text: str) -> None:
+    events = list(cfg.get("events") or [])
+    events.append({"time": time.time(), "text": text})
+    cfg["events"] = events[-50:]
+
+
+def all_screenshots(instances: list[Instance] | None = None, limit: int = 60) -> list[Path]:
+    instances = instances if instances is not None else list_instances()
+    shots = [p for i in instances for p in list_screenshots(i, limit)]
+    return sorted(shots, key=lambda p: p.stat().st_mtime, reverse=True)[:limit]
+
+
+TIPS = [
+    "Совет: пресеты «Техно» и «Магия» собираются лучше на версиях, где есть все моды, лаунчер подберёт её сам.",
+    "Совет: перед сменой версии сборки лаунчер предлагает бэкап миров, не отказывайтесь.",
+    "Совет: закрепите любимую сборку, она будет первой на главной.",
+    "Совет: импорт из CurseForge и Prism копирует миры и конфиги, исходная сборка не трогается.",
+    "Совет: серверы с пингом живут в профиле, оттуда можно зайти в один клик.",
+]

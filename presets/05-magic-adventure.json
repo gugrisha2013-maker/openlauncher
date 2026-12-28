@@ -1,0 +1,69 @@
+{
+  "order": 5,
+  "name": "Магия и приключения",
+  "desc": "Новые миры и структуры (Terralith, Tectonic, Yung's, Dungeons Arise), заклинания и артефакты, подземелья и боссы.",
+  "mc_version": "latest",
+  "loaders": [
+    "NeoForge",
+    "Fabric"
+  ],
+  "ram_mb": 6144,
+  "tags": [
+    "Приключения",
+    "Магия"
+  ],
+  "mods": [
+    "terralith",
+    "tectonic",
+    "jade",
+    "appleskin",
+    "xaeros-minimap",
+    "xaeros-world-map",
+    "waystones",
+    "yungs-api",
+    "yungs-better-dungeons",
+    "yungs-better-mineshafts",
+    "yungs-better-strongholds",
+    "yungs-better-desert-temples",
+    "yungs-better-ocean-monuments",
+    "yungs-better-witch-huts",
+    "when-dungeons-arise",
+    {
+      "slug": "repurposed-structures-forge",
+      "alt": [
+        "repurposed-structures-fabric"
+      ]
+    },
+    "naturalist",
+    "ferrite-core",
+    "entityculling",
+    "mouse-tweaks",
+    "cloth-config"
+  ],
+  "mods_by_loader": {
+    "NeoForge": [
+      "ars-nouveau",
+      "botania",
+      "irons-spells-n-spellbooks",
+      "artifacts",
+      "curios",
+      "jei",
+      "the-twilight-forest-unofficial",
+      "farmers-delight",
+      "sophisticated-backpacks",
+      "biomes-o-plenty"
+    ],
+    "Fabric": [
+      "fabric-api",
+      "emi",
+      "hex-casting",
+      "irons-spells-n-spellbooks",
+      "bosses-of-mass-destruction",
+      "modmenu",
+      "sodium",
+      "lithium",
+      "artifacts"
+    ]
+  },
+  "id": "05-magic-adventure"
+}

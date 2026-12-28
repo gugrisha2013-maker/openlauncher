@@ -1,0 +1,59 @@
+{
+  "order": 3,
+  "name": "Ваниль+",
+  "desc": "Ванильная игра с удобствами: мини-карта, подсказки (Jade, AppleSkin), рецепты (EMI), звуки, анимации, шейдер и ресурспак.",
+  "mc_version": "latest",
+  "loaders": [
+    "Fabric",
+    "NeoForge"
+  ],
+  "ram_mb": 4096,
+  "tags": [
+    "Удобства",
+    "Шейдеры"
+  ],
+  "mods": [
+    "appleskin",
+    "jade",
+    "xaeros-minimap",
+    "xaeros-world-map",
+    "mouse-tweaks",
+    "shulkerboxtooltip",
+    "entity-model-features",
+    "entitytexturefeatures",
+    "presence-footsteps",
+    "sound-physics-remastered",
+    "emi",
+    "cloth-config",
+    "no-chat-reports",
+    "ferrite-core",
+    "entityculling",
+    "immediatelyfast",
+    "sodium",
+    "sodium-extra",
+    "reeses-sodium-options",
+    "iris"
+  ],
+  "mods_by_loader": {
+    "Fabric": [
+      "fabric-api",
+      "lithium",
+      "modmenu",
+      "lambdynamiclights",
+      "continuity",
+      "visuality",
+      "inventory-profiles-next",
+      "3dskinlayers",
+      "chat-heads",
+      "dynamic-fps"
+    ],
+    "NeoForge": []
+  },
+  "shaders": [
+    "complementary-reimagined"
+  ],
+  "resourcepacks": [
+    "fresh-animations"
+  ],
+  "id": "03-vanilla-plus"
+}

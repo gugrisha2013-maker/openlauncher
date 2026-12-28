@@ -63,12 +63,21 @@ check("RAM: ваниль меньше модов", core.recommended_ram("Vanilla
 
 # ===== пресеты (сеть и установка подменены)
 presets = core.load_presets()
-check("6 встроенных пресетов", len(presets) == 6 and all({"name", "desc", "loader"} <= set(p) for p in presets))
+check("9 встроенных пресетов", len(presets) == 9 and all({"name", "desc", "loaders"} <= set(p) for p in presets))
 by_id = {p["id"]: p for p in presets}
-check("пресет «Оптимизация»: Sodium и Fabric", by_id["optimization"]["loader"] == "Fabric"
-      and "sodium" in by_id["optimization"]["mods"])
-check("классика: старые версии", by_id["classic-1122"]["mc_version"] == "1.12.2"
-      and by_id["classic-1165"]["mc_version"] == "1.16.5")
+opt = by_id["02-optimization"]
+check("пресет «Оптимизация+»: Sodium, Fabric, 15+ модов", "Fabric" in core.preset_loaders(opt)
+      and "sodium" in [e["slug"] for e in core.preset_entries(opt, "Fabric")]
+      and core.preset_mod_count(opt, "Fabric") >= 15)
+check("большие пресеты: Ваниль+/Техно/Магия 20+ модов",
+      core.preset_mod_count(by_id["03-vanilla-plus"], "Fabric") >= 20
+      and core.preset_mod_count(by_id["04-techno"], "NeoForge") >= 20
+      and core.preset_mod_count(by_id["05-magic-adventure"], "NeoForge") >= 20)
+check("в пресетах нет известных конфликтов", all(
+    not core.find_conflicts([e["slug"] for e in core.preset_entries(p, loader)])
+    for p in presets for loader in core.preset_loaders(p)))
+check("классика: старые версии", by_id["08-classic-1122"]["mc_version"] == "1.12.2"
+      and by_id["09-classic-1165"]["mc_version"] == "1.16.5")
 
 installed_slugs = []
 
@@ -86,7 +95,8 @@ class FakeResp:
 
 core.minecraft_versions = lambda snapshots=False: ["1.21.4", "1.21.1", "1.20.1"]
 core.loader_supports = lambda loader, mc: not (loader == "Fabric" and mc == "1.21.4")
-core._http.get = lambda url, **kw: FakeResp({"game_versions": ["1.21.4", "1.21.1"]})
+core.project_coverage = lambda slugs: {slug: {"game_versions": {"1.21.1"}, "loaders": {"fabric", "quilt", "neoforge", "forge"}}
+                                       for slug in slugs}
 core.install_instance = lambda inst, cb=None: (setattr(inst, "version_id", inst.mc_version), inst.save())
 
 
@@ -100,20 +110,20 @@ def fake_install_mod(inst, slug, *a, **kw):
 real_install_mod = core.install_mod
 core.install_mod = fake_install_mod
 
-inst, failed = core.create_from_preset(by_id["optimization"])
+inst, failed = core.create_from_preset(opt)
 check("пресет: версия подобрана под мод и загрузчик (не 1.21.4)", inst.mc_version == "1.21.1")
 check("пресет: недоступный мод попадает в отчёт, остальные ставятся",
-      failed == ["modernfix"] and installed_slugs == ["sodium", "lithium", "ferrite-core", "entityculling"])
-low, _ = core.create_from_preset(by_id["lowend"])
+      failed == ["modernfix"] and "sodium" in installed_slugs and len(installed_slugs) >= 15)
+low, _ = core.create_from_preset(by_id["07-lowend"])
 opts = (low.dir / "options.txt").read_text()
 check("«Слабый ПК»: настройки графики записаны", "renderDistance:6" in opts and "maxFps:60" in opts)
 check("«Слабый ПК»: память не выше потолка", low.ram_mb <= core.max_game_ram_mb() and "G1GC" in low.jvm_args)
-classic, _ = core.create_from_preset(by_id["classic-1122"])
+classic, _ = core.create_from_preset(by_id["08-classic-1122"])
 check("классика 1.12.2 создаётся как есть", classic.mc_version == "1.12.2" and classic.loader == "Vanilla")
 
 n_before = len(core.list_instances())
 try:
-    core.create_from_preset(by_id["optimization"], cancelled=lambda: True)
+    core.create_from_preset(opt, cancelled=lambda: True)
     check("отмена прерывает создание", False)
 except core.Cancelled:
     check("отмена прерывает создание и удаляет недоделанный инстанс", len(core.list_instances()) == n_before)
@@ -125,7 +135,7 @@ def boom(inst, cb=None):
 
 core.install_instance = boom
 try:
-    core.create_from_preset(by_id["vanilla"])
+    core.create_from_preset(by_id["01-vanilla"])
 except RuntimeError:
     check("ошибка установки не оставляет мусорный инстанс", len(core.list_instances()) == n_before)
 
@@ -140,6 +150,41 @@ t.save()
 core.install_mod(t, "sodium", "Sodium")
 check("slug заменяется на настоящий id проекта", t.mods[0]["project_id"] == "CANON")
 check("повторная установка той же версии ничего не качает", core.install_mod(t, "sodium", "Sodium") == [])
+
+# ===== импорт из других лаунчеров, автообновление, серверы, достижения
+import pathlib as _pl
+src = _pl.Path(_tmp) / "Prism" / "instances" / "MyPack"
+(src / ".minecraft" / "mods").mkdir(parents=True)
+(src / ".minecraft" / "mods" / "x.jar").write_bytes(b"jar")
+(src / ".minecraft" / "saves" / "W").mkdir(parents=True)
+(src / ".minecraft" / "options.txt").write_text("renderDistance:8")
+(src / "mmc-pack.json").write_text(json.dumps({"components": [
+    {"uid": "net.minecraft", "version": "1.21.1"}, {"uid": "net.fabricmc.fabric-loader", "version": "0.16"}]}))
+(src / "instance.cfg").write_text("name=MyPack\n")
+cands = core.find_import_candidates([_pl.Path(_tmp) / "Prism" / "instances"])
+check("импорт: Prism-сборка найдена и опознана", len(cands) == 1 and cands[0]["mc_version"] == "1.21.1"
+      and cands[0]["loader"] == "Fabric" and cands[0]["mods"] == 1)
+imp = core.import_instance_folder(cands[0])
+check("импорт: моды, миры и options скопированы, исходник цел",
+      (imp.dir / "mods" / "x.jar").exists() and (imp.dir / "saves" / "W").is_dir()
+      and (imp.dir / "options.txt").exists() and (src / ".minecraft" / "mods" / "x.jar").exists())
+cf = _pl.Path(_tmp) / "CFPack"
+(cf / "mods").mkdir(parents=True)
+(cf / "minecraftinstance.json").write_text(json.dumps(
+    {"name": "CFPack", "gameVersion": "1.20.1", "baseModLoader": {"name": "neoforge-47"}}))
+check("импорт: CurseForge опознан", core.describe_import_folder(cf)["loader"] == "NeoForge")
+check("автообновление: новая версия видна, старая нет",
+      core.parse_release({"tag_name": "v9.9.9", "html_url": "u", "assets": [
+          {"name": "OpenLauncher-Windows.exe", "browser_download_url": "a", "size": 3}]})["version"] == "9.9.9"
+      and core.parse_release({"tag_name": "v0.1.0", "assets": []}) is None)
+check("сервер: статус разбирается", core.parse_server_status(
+    {"description": {"text": "§aПривет"}, "players": {"online": 2, "max": 20},
+     "version": {"name": "1.21"}}, 42) == {"online": True, "motd": "Привет", "players": 2,
+                                           "max": 20, "version": "1.21", "latency_ms": 42})
+check("достижения и профиль считаются", "five_instances" not in core.earned_achievements({}, [imp])
+      and core.profile_stats([imp])["instances"] == 1)
+check("quickPlay: 1.20+ без server/port, старые с ними",
+      core._mc_at_least("1.21.1", (1, 20)) and not core._mc_at_least("1.16.5", (1, 20)))
 
 # ===== интерфейс
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
@@ -158,7 +203,7 @@ core.search_projects = lambda *a, **k: [{"project_id": "p1", "title": "Sodium", 
                                          "description": "d", "icon_url": None}]
 w = app.Main()
 w.show()
-check("первый запуск: онбординг и 6 пресетов", w.home.stack.currentIndex() == 0 and len(w.home.onb_presets.items) == 6)
+check("первый запуск: онбординг и 9 пресетов", w.home.stack.currentIndex() == 0 and len(w.home.onb_presets.items) == 9)
 check("в первом запуске нет карточек инстансов", len(w.home.grid.items) == 0)
 
 w.nick_edits[0][0].setText("a!")
@@ -212,6 +257,14 @@ for _ in range(30):
         break
 check("отмена останавливает операцию", w.heavy is None)
 check("журнал по умолчанию свёрнут", widgets.LogDock().expanded is False)
+
+# ===== регрессия: каталог не должен падать при быстрых переключениях и битых данных
+import subprocess  # noqa: E402
+
+_r = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "stress_catalog.py"), "12"],
+                    capture_output=True, text=True, timeout=240)
+check("каталог выдерживает быстрые клики, битые ответы и ломающиеся карточки (нет падения Qt)",
+      _r.returncode == 0 and "Destroyed while thread" not in _r.stderr)
 
 print("\nВСЁ ОК" if ok else "\nЕСТЬ ОШИБКИ")
 sys.exit(0 if ok else 1)

@@ -1,0 +1,63 @@
+{
+  "order": 4,
+  "name": "Техно",
+  "desc": "Механизмы и автоматизация: Create, Mekanism, Applied Energistics 2, Thermal, Immersive Engineering, удобные хранилища.",
+  "mc_version": "latest",
+  "loaders": [
+    "NeoForge",
+    "Forge"
+  ],
+  "ram_mb": 6144,
+  "tags": [
+    "Автоматизация",
+    "Для модов"
+  ],
+  "mods": [
+    "create",
+    "mekanism",
+    "ae2",
+    "jei",
+    "jade",
+    "curios",
+    {
+      "slug": "powah-rearchitected",
+      "alt": [
+        "powah"
+      ]
+    },
+    {
+      "slug": "immersive-engineering",
+      "alt": [
+        "immersiveengineering"
+      ]
+    },
+    "thermal-foundation",
+    "thermal-expansion",
+    "thermal-innovation",
+    "cofh-core",
+    "functional-storage",
+    "sophisticated-backpacks",
+    "sophisticated-storage",
+    "pipez",
+    {
+      "slug": "createaddition",
+      "alt": [
+        "create-crafts-and-additions"
+      ]
+    },
+    "xaeros-minimap",
+    "xaeros-world-map",
+    "appleskin",
+    "mouse-tweaks",
+    "ferrite-core",
+    "entityculling",
+    "immediatelyfast",
+    {
+      "slug": "sodium",
+      "alt": [
+        "embeddium"
+      ]
+    }
+  ],
+  "id": "04-techno"
+}

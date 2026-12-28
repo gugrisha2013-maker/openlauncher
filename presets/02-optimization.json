@@ -1,7 +1,38 @@
 {
-  "order": 2, "id": "optimization", "name": "Оптимизация",
-  "desc": "Fabric + Sodium, Lithium, FerriteCore, EntityCulling и ModernFix. Больше FPS без изменения геймплея.",
-  "mc_version": "latest", "loader": "Fabric",
-  "mods": ["sodium", "lithium", "ferrite-core", "entityculling", "modernfix"],
-  "ram_mb": 4096, "tags": ["Рекомендуем", "Больше FPS"]
+  "order": 2,
+  "name": "Оптимизация+",
+  "desc": "Максимум FPS без изменения геймплея: Sodium, Lithium, FerriteCore, ImmediatelyFast, ModernFix, C2ME и другие.",
+  "mc_version": "latest",
+  "loaders": [
+    "Fabric",
+    "Quilt"
+  ],
+  "ram_mb": 4096,
+  "tags": [
+    "Рекомендуем",
+    "Больше FPS"
+  ],
+  "mods": [
+    "fabric-api",
+    "sodium",
+    "lithium",
+    "ferrite-core",
+    "entityculling",
+    "modernfix",
+    "immediatelyfast",
+    "moreculling",
+    "debugify",
+    "no-chat-reports",
+    "krypton",
+    "cloth-config",
+    "modmenu",
+    "dynamic-fps",
+    "sodium-extra",
+    "reeses-sodium-options",
+    "memoryleakfix",
+    "badoptimizations",
+    "c2me-fabric",
+    "ksyxis"
+  ],
+  "id": "02-optimization"
 }

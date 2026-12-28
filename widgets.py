@@ -1,7 +1,7 @@
 """Повторно используемые виджеты: карточки, сетка, пустые состояния, прогресс, журнал."""
 import traceback
 
-from PySide6.QtCore import QSize, Qt, QThread, Signal
+from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QPlainTextEdit, QProgressBar,
@@ -26,6 +26,48 @@ def stage_ru(s: str) -> str:
         if key in low:
             return ru
     return s
+
+
+_LIVE: set = set()
+_SEEN_FINISHED: set = set()
+_reaper = None
+
+
+def _reap():
+    """Отпускает поток только на втором тике после завершения: за это время главный поток успевает принять
+    его сигнал «готово». Если удалить объект раньше, PySide отбрасывает ещё не доставленный сигнал,
+    и результат операции теряется молча."""
+    for th in list(_LIVE):
+        if not th.isFinished():
+            continue
+        if th in _SEEN_FINISHED:
+            th.wait()
+            _LIVE.discard(th)
+            _SEEN_FINISHED.discard(th)
+        else:
+            _SEEN_FINISHED.add(th)
+
+
+def keep_thread(th: QThread) -> QThread:
+    """QThread нельзя удалять, пока он работает, иначе Qt роняет всю программу («Destroyed while thread is still
+    running»). Нельзя и отпускать ссылку в обработчике finished: в этот момент поток ещё считается работающим.
+    Поэтому держим ссылку, а освобождает таймер главного потока, когда isFinished() уже истинно."""
+    global _reaper
+    _LIVE.add(th)
+    if _reaper is None:
+        _reaper = QTimer()
+        _reaper.setInterval(250)
+        _reaper.timeout.connect(_reap)
+        _reaper.start()
+    return th
+
+
+def shutdown_threads(timeout_ms: int = 3000) -> None:
+    """При выходе просим фоновые потоки остановиться и ждём их: иначе Qt роняет процесс на закрытии."""
+    for th in list(_LIVE):
+        th.requestInterruption()
+    for th in list(_LIVE):
+        th.wait(timeout_ms)
 
 
 class Task(QThread):
@@ -80,8 +122,11 @@ class LogReader(QThread):
         self.proc = proc
 
     def run(self):
-        for ln in self.proc.stdout:
-            self.line.emit(ln.rstrip())
+        try:
+            for ln in self.proc.stdout:
+                self.line.emit(ln.rstrip())
+        except Exception as e:  # noqa: BLE001  (битая кодировка и т.п. не должна ронять лаунчер)
+            self.line.emit(f"[ошибка чтения лога: {e}]")
         code = self.proc.wait()
         self.line.emit(f"[игра закрыта, код {code}]")
         self.ended.emit(code)
@@ -109,7 +154,8 @@ class IconFetcher(QThread):
                 except Exception:  # noqa: BLE001
                     continue
                 _ICON_CACHE[url] = data
-            self.got.emit(self.gen, key, data)
+            if not self.isInterruptionRequested():
+                self.got.emit(self.gen, key, data)
 
 
 # ---------------------------------------------------------------- базовые элементы
@@ -270,8 +316,11 @@ class InstanceCard(QFrame):
         lay.addStretch()
         self.btn = button("Стоп" if running else "Играть", primary=True)
         self.btn.setEnabled(running or not blocked)
-        self.btn.clicked.connect(lambda: self.play.emit(inst))
+        self.btn.clicked.connect(self._on_play)
         lay.addWidget(self.btn)
+
+    def _on_play(self):
+        self.play.emit(self.inst)
 
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
@@ -289,7 +338,7 @@ class PresetCard(QFrame):
         super().__init__()
         self.preset = preset
         self.setObjectName("card")
-        self.setMinimumHeight(172)
+        self.setMinimumHeight(190)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 16, 16, 14)
         lay.setSpacing(8)
@@ -304,15 +353,23 @@ class PresetCard(QFrame):
         d = label(preset.get("desc", ""), "muted", wrap=True)
         d.setAlignment(Qt.AlignTop)
         lay.addWidget(d, 1)
+        loaders = core.preset_loaders(preset)
+        n = max(core.preset_mod_count(preset, ld) for ld in loaders)
+        facts = [f"{n} модов" if n else "без модов", " / ".join(loaders),
+                 f"~{(preset.get('ram_mb') or 4096) / 1024:g} ГБ"]
+        lay.addWidget(label("  ·  ".join(facts), "small"))
         tags = QHBoxLayout()
         tags.setSpacing(6)
         for t in preset.get("tags", [])[:2]:
             tags.addWidget(label(t, "badge"))
         tags.addStretch()
         lay.addLayout(tags)
-        b = button("Создать в один клик", primary=True)
-        b.clicked.connect(lambda: self.create.emit(preset))
+        b = button("Выбрать и создать", primary=True)
+        b.clicked.connect(self._on_create)
         lay.addWidget(b)
+
+    def _on_create(self):
+        self.create.emit(self.preset)
 
 
 class ProjectCard(QFrame):
@@ -344,19 +401,28 @@ class ProjectCard(QFrame):
         act.setSpacing(6)
         self.btn = button("Создать инстанс" if kind == "modpack" else "Установить", primary=True)
         self.btn.setMinimumWidth(150)
-        self.btn.clicked.connect(lambda: self.install.emit(self))
+        self.btn.clicked.connect(self._on_install)
         act.addWidget(self.btn)
         if kind != "modpack":
             v = button("Выбрать версию…", name="flat")
-            v.clicked.connect(lambda: self.versions.emit(self))
+            v.clicked.connect(self._on_versions)
             act.addWidget(v)
         act.addStretch()
         row.addLayout(act)
 
+    def _on_install(self):
+        self.install.emit(self)
+
+    def _on_versions(self):
+        self.versions.emit(self)
+
     def set_icon(self, data: bytes):
-        pm = QPixmap()
-        if pm.loadFromData(data):
-            self.icon.setPixmap(pix(pm, 56))
+        try:
+            pm = QPixmap()
+            if pm.loadFromData(data):
+                self.icon.setPixmap(pix(pm, 56))
+        except Exception:  # noqa: BLE001  (битая картинка остаётся буквой)
+            pass
 
     def set_state(self, state: str):
         if state == "busy":
@@ -386,7 +452,7 @@ class ContentRow(QFrame):
         self.chk = QCheckBox()
         self.chk.setChecked(entry["enabled"])
         self.chk.setToolTip("Включён" if entry["enabled"] else "Выключен: игра его не загрузит")
-        self.chk.toggled.connect(lambda _: self.toggled.emit(entry))
+        self.chk.toggled.connect(self._on_toggle)
         lay.addWidget(self.chk)
         col = QVBoxLayout()
         col.setSpacing(0)
@@ -400,11 +466,20 @@ class ContentRow(QFrame):
         if has_update and entry.get("project_id"):
             lay.addWidget(label("Есть обновление", "warnbadge"))
             b = button("Обновить", primary=True)
-            b.clicked.connect(lambda: self.update.emit(entry))
+            b.clicked.connect(self._on_update)
             lay.addWidget(b)
         rm = button("Удалить", name="danger")
-        rm.clicked.connect(lambda: self.removed.emit(entry))
+        rm.clicked.connect(self._on_remove)
         lay.addWidget(rm)
+
+    def _on_toggle(self, *_):
+        self.toggled.emit(self.entry)
+
+    def _on_update(self):
+        self.update.emit(self.entry)
+
+    def _on_remove(self):
+        self.removed.emit(self.entry)
 
 
 # ---------------------------------------------------------------- прогресс и журнал

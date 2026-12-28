@@ -1,0 +1,46 @@
+{
+  "order": 7,
+  "name": "Для слабого ПК",
+  "desc": "Fabric и 15 лёгких оптимизаций, дальность прорисовки 6 чанков, без теней и частиц, 60 FPS, экономная память.",
+  "mc_version": "latest",
+  "loaders": [
+    "Fabric"
+  ],
+  "ram_mb": 2048,
+  "jvm_args": "-XX:+UseG1GC -XX:MaxGCPauseMillis=100",
+  "tags": [
+    "Мало памяти",
+    "Больше FPS"
+  ],
+  "mods": [
+    "fabric-api",
+    "sodium",
+    "lithium",
+    "ferrite-core",
+    "entityculling",
+    "immediatelyfast",
+    "modernfix",
+    "dynamic-fps",
+    "moreculling",
+    "sodium-extra",
+    "reeses-sodium-options",
+    "badoptimizations",
+    "krypton",
+    "memoryleakfix",
+    "no-chat-reports"
+  ],
+  "options": {
+    "renderDistance": 6,
+    "simulationDistance": 5,
+    "graphicsMode": 0,
+    "fancyGraphics": "false",
+    "particles": 2,
+    "maxFps": 60,
+    "entityDistanceScaling": 0.5,
+    "biomeBlendRadius": 0,
+    "ao": "false",
+    "entityShadows": "false",
+    "mipmapLevels": 0
+  },
+  "id": "07-lowend"
+}

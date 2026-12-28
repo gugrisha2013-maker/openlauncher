@@ -11,8 +11,9 @@ from PySide6.QtWidgets import (
 
 import core
 import theme
+from dialogs import UpdatePlanDialog
 from widgets import (ContentRow, EmptyState, FlowGrid, IconFetcher, InstanceCard, PresetCard,
-                     ProjectCard, button, elide, instance_pixmap, label)
+                     ProjectCard, button, elide, instance_pixmap, keep_thread, label)
 
 
 def scroll(widget: QWidget) -> QScrollArea:
@@ -69,7 +70,9 @@ class HomePage(QWidget):
         b2.clicked.connect(lambda: self.main.import_mrpack())
         b3 = button("Популярные сборки")
         b3.clicked.connect(lambda: self.main.open_catalog(None, "modpack"))
-        for b in (b1, b2, b3):
+        b4 = button("Импорт из другого лаунчера")
+        b4.clicked.connect(self.main.import_other_launcher)
+        for b in (b1, b2, b4, b3):
             row.addWidget(b)
         row.addStretch()
         v.addLayout(row)
@@ -97,7 +100,14 @@ class HomePage(QWidget):
         b_pack.clicked.connect(lambda: self.main.import_mrpack())
         b_json = button("Импорт пресета")
         b_json.clicked.connect(lambda: self.main.import_preset())
-        for b in (b_new, b_pack, b_json):
+        b_imp = button("Импорт из лаунчера")
+        b_imp.clicked.connect(self.main.import_other_launcher)
+        self.sort_inst = QComboBox()
+        for key, text in (("recent", "Недавние"), ("name", "По названию"), ("playtime", "По времени игры")):
+            self.sort_inst.addItem(text, key)
+        self.sort_inst.currentIndexChanged.connect(lambda *_: self.refresh())
+        head.addWidget(self.sort_inst)
+        for b in (b_new, b_pack, b_imp, b_json):
             head.addWidget(b)
         v.addLayout(head)
         self.grid = FlowGrid(270)
@@ -105,6 +115,8 @@ class HomePage(QWidget):
         self.no_match = label("Ничего не найдено по такому запросу.", "muted")
         v.addWidget(self.no_match)
         v.addSpacing(10)
+        import datetime as _dt
+        v.addWidget(label(core.TIPS[_dt.date.today().toordinal() % len(core.TIPS)], "muted", wrap=True))
         v.addWidget(label("Готовые пресеты", "h2"))
         self.lib_presets = FlowGrid(255)
         v.addWidget(self.lib_presets)
@@ -128,7 +140,13 @@ class HomePage(QWidget):
         self.stack.setCurrentIndex(1 if m.instances else 0)
         q = self.search.text().strip().lower()
         cards = []
-        for it in m.instances:
+        items = list(m.instances)
+        mode = self.sort_inst.currentData() if hasattr(self, "sort_inst") else "recent"
+        if mode == "name":
+            items.sort(key=lambda i: (not i.pinned, i.name.lower()))
+        elif mode == "playtime":
+            items.sort(key=lambda i: (not i.pinned, -i.play_seconds))
+        for it in items:
             if q and q not in it.name.lower():
                 continue
             running = m.is_running(it)
@@ -152,6 +170,7 @@ class InstancePage(QWidget):
         self.main = main
         self.inst = None
         self.updates: set[str] = set()
+        self.update_plan: dict = {}
         lay = QVBoxLayout(self)
         lay.setContentsMargins(28, 18, 28, 8)
         lay.setSpacing(10)
@@ -190,6 +209,7 @@ class InstancePage(QWidget):
     def set_instance(self, inst):
         if not self.inst or self.inst.name != inst.name:
             self.updates = set()
+            self.update_plan = {}
         self.inst = inst
         self.update_header()
         self.fill_settings()
@@ -286,34 +306,38 @@ class InstancePage(QWidget):
             self.main.refresh_home()
 
     def on_update(self, e):
-        it = self.inst
-        self.main.run_task(
-            lambda t: core.install_mod(it, e["project_id"], e["title"], e["kind"], with_deps=False),
-            lambda _: (self.updates.discard(e["project_id"]), self.refresh_content(),
-                       self.main.toast(f"Обновлено: {e['title']}")))
+        item = self.update_plan.get(e["project_id"])
+        if item:
+            self.main.apply_updates(self.inst, [item], self._after_update)
 
     def check_updates(self, silent=False):
         it = self.inst
 
-        def done(found):
-            self.updates = {m["project_id"] for m in found}
+        def done(plan):
+            self.update_plan = {x["entry"]["project_id"]: x for x in plan}
+            self.updates = set(self.update_plan)
             self.refresh_content()
-            self.main.toast(f"Есть обновления: {len(found)}" if found else "Всё актуально")
+            self.main.toast(f"Есть обновления: {len(plan)}" if plan else "Всё актуально")
 
-        self.main.run_task(lambda t: core.check_updates(it), done, silent=silent)
+        self.main.run_task(lambda t: core.plan_updates(it), done, silent=silent)
 
     def update_all(self):
-        it = self.inst
-        todo = [m for m in it.mods if m["project_id"] in self.updates]
-        if not todo:
-            return
+        """Показывает, что именно обновится, и ставит только выбранное."""
+        if not self.update_plan:
+            return self.check_updates()
+        d = UpdatePlanDialog(list(self.update_plan.values()), self)
+        if d.exec():
+            chosen = d.selected()
+            if chosen:
+                self.main.apply_updates(self.inst, chosen, self._after_update)
 
-        def done(names):
-            self.updates = set()
-            self.refresh_content()
-            self.main.toast(f"Обновлено: {len(names)} (бэкап миров сделан заранее)")
-
-        self.main.run_task(lambda t: core.update_all(it, todo), done, title="Обновляю моды", progress=True)
+    def _after_update(self, report):
+        for title, _, _ in report["updated"]:
+            for pid, x in list(self.update_plan.items()):
+                if x["entry"]["title"] == title:
+                    self.update_plan.pop(pid)
+        self.updates = set(self.update_plan)
+        self.refresh_content()
 
     # ---------------------------------------------------------------- миры
     def _build_worlds(self):
@@ -475,6 +499,15 @@ class InstancePage(QWidget):
         outer, ov = vbox((0, 12, 0, 0), 8)
         body, v = vbox((0, 0, 8, 0), 6)
 
+        g = QGroupBox("Версия игры")
+        gl = QHBoxLayout(g)
+        self.ver_label = label("", "muted")
+        gl.addWidget(self.ver_label, 1)
+        b_ver = button("Сменить версию…")
+        b_ver.clicked.connect(lambda: self.main.change_version(self.inst))
+        gl.addWidget(b_ver)
+        v.addWidget(g)
+
         g = QGroupBox("Игра")
         gl = QVBoxLayout(g)
         row = QHBoxLayout()
@@ -602,6 +635,7 @@ class InstancePage(QWidget):
         it = self.inst
         if not it:
             return
+        self.ver_label.setText(f"Сейчас: Minecraft {it.mc_version}, {it.loader}. Моды подберутся под новую версию.")
         self._ram_changed(min(it.ram_mb, self.ram_spin.maximum()))
         self.java_auto.setChecked(not it.java_path)
         self.java_path.setText(it.java_path)
@@ -759,8 +793,9 @@ class CatalogPage(QWidget):
     # ---- загрузка результатов
     def _clear_cards(self):
         for c in self.cards:
-            self.res.removeWidget(c)
-            c.deleteLater()
+            if c is not None:
+                self.res.removeWidget(c)
+                c.deleteLater()
         self.cards = []
 
     def _show_message(self, glyph, title, text, btn=None, cb=None):
@@ -787,6 +822,8 @@ class CatalogPage(QWidget):
             self.offset = 0
             self._clear_cards()
             self.icon_gen += 1
+            if self.icon_thread:                      # старые иконки больше не нужны, но поток живёт до конца
+                self.icon_thread.requestInterruption()
         q = self.q.text().strip()
         sort = self.sort.currentData()
         if q and not self.sort_touched:
@@ -811,7 +848,12 @@ class CatalogPage(QWidget):
     def _loaded(self, key, gen, hits, reset):
         self.cache[key] = hits
         if gen == self.gen:
-            self._show_hits(hits, gen, reset)
+            try:
+                self._show_hits(hits, gen, reset)
+            except Exception as e:  # noqa: BLE001  (не роняем каталог из-за одной странной карточки)
+                self.main.log(f"Каталог: не удалось показать результаты: {type(e).__name__}: {e}")
+                self._show_message("!", "Не удалось показать результаты", core.friendly_error(e),
+                                   "Повторить", self.reload)
 
     def _show_hits(self, hits, gen, reset):
         self.busy.hide()
@@ -824,22 +866,27 @@ class CatalogPage(QWidget):
         installed = {m["project_id"] for m in inst.mods} if inst else set()
         start = len(self.cards)
         for h in hits:
-            card = ProjectCard(h, self.kind)
-            card.install.connect(self.on_install)
-            card.versions.connect(self.on_versions)
-            if h["project_id"] in installed:
-                card.set_state("installed")
-            self.res.insertWidget(self.res.count() - 2, card)
+            try:
+                card = ProjectCard(h, self.kind)
+                card.install.connect(self.on_install)
+                card.versions.connect(self.on_versions)
+                if h["project_id"] in installed:
+                    card.set_state("installed")
+                self.res.insertWidget(self.res.count() - 2, card)
+            except Exception as e:  # noqa: BLE001  (одна странная карточка не должна ломать страницу)
+                self.main.log(f"Каталог: пропущена карточка «{h.get('title', '?')}»: {type(e).__name__}: {e}")
+                self.cards.append(None)               # место сохраняем, чтобы индексы иконок не съехали
+                continue
             self.cards.append(card)
         self.more_btn.setVisible(len(hits) >= self.PAGE)
         todo = [(start + i, h["icon_url"]) for i, h in enumerate(hits) if h.get("icon_url")]
         if todo:
-            self.icon_thread = IconFetcher(self.icon_gen, todo)
+            self.icon_thread = keep_thread(IconFetcher(self.icon_gen, todo))
             self.icon_thread.got.connect(self._on_icon)
             self.icon_thread.start()
 
     def _on_icon(self, gen, idx, data):
-        if gen == self.icon_gen and idx < len(self.cards):
+        if gen == self.icon_gen and idx < len(self.cards) and self.cards[idx] is not None:
             self.cards[idx].set_icon(data)
 
     def more(self):

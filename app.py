@@ -1,7 +1,10 @@
 """OpenLauncher: главное окно. Запуск: python app.py"""
+import os
 import re
 import sys
+import threading
 import time
+import traceback
 from collections import deque
 
 from PySide6.QtCore import QUrl
@@ -12,9 +15,11 @@ from PySide6.QtWidgets import (
 
 import core
 import theme
-from dialogs import NewInstanceDialog, SettingsDialog
+from dialogs import (ImportDialog, NewInstanceDialog, PresetDialog, ProfileDialog, SettingsDialog,
+                     TextDialog, VersionChangeDialog, VersionPlanDialog)
 from pages import CatalogPage, HomePage, InstancePage
-from widgets import LogDock, LogReader, ProgressPanel, Task, button, label, stage_ru
+from widgets import (LogDock, LogReader, ProgressPanel, Task, button, keep_thread, label, shutdown_threads,
+                     stage_ru)
 
 NICK_RE = re.compile(r"[A-Za-z0-9_]{3,16}")
 PAGE_HOME, PAGE_INSTANCE, PAGE_CATALOG = 0, 1, 2
@@ -39,6 +44,10 @@ class Main(QMainWindow):
         self._titlebar_done = False
         self._build_ui()
         self.reload()
+        if not self.cfg.get("first_launch"):
+            self.cfg["first_launch"] = time.time()
+            core.save_config(self.cfg)
+        self._check_launcher_update()
         self.show_page(PAGE_HOME)
         for key, fn in (("Ctrl+N", self.new_instance), ("Ctrl+F", self.focus_search),
                         ("Ctrl+,", self.open_settings), ("F5", self.reload)):
@@ -80,6 +89,10 @@ class Main(QMainWindow):
         sl.addWidget(nick)
         sl.addWidget(err)
         sl.addSpacing(6)
+        b_profile = button("👤  Профиль", nav=True)
+        b_profile.setToolTip("Статистика, достижения, серверы")
+        b_profile.clicked.connect(self.open_profile)
+        sl.addWidget(b_profile)
         b_set = button("⚙  Настройки", nav=True)
         b_set.setToolTip("Настройки лаунчера: тема, цвета, поведение")
         b_set.clicked.connect(self.open_settings)
@@ -232,6 +245,15 @@ class Main(QMainWindow):
             sb = self.dock.view.verticalScrollBar()
             sb.setValue(sb.maximum())
 
+    def on_unhandled(self, msg, details):
+        """Сюда попадает любая необработанная ошибка: приложение продолжает работать."""
+        try:
+            self.dock.append(details)
+            self.dock.expand()
+            self.show_error(f"Что-то пошло не так: {msg}\nПодробности записаны в журнал и в файл {core.ERROR_LOG.name}.")
+        except Exception:  # noqa: BLE001
+            pass
+
     def info(self, title, text):
         QMessageBox.information(self, title, text)
 
@@ -251,7 +273,7 @@ class Main(QMainWindow):
         if progress and self.heavy is not None:
             self.toast("Дождитесь окончания текущей операции")
             return None
-        t = Task(fn)
+        t = keep_thread(Task(fn))
         t.status.connect(self._on_status)
         if progress:
             t.progress.connect(self.progress.set_progress)
@@ -261,7 +283,7 @@ class Main(QMainWindow):
             self.dock.expand()
         t.ok.connect(lambda r: self._task_ok(r, on_ok, progress))
         t.fail.connect(lambda msg, raw: self._task_fail(msg, raw, silent, on_fail, progress))
-        t.finished.connect(lambda: self.tasks.remove(t) if t in self.tasks else None)
+        self.tasks = [x for x in self.tasks if not x.isFinished()]   # ссылки отпускаем только у завершённых
         self.tasks.append(t)
         t.start()
         return t
@@ -275,7 +297,10 @@ class Main(QMainWindow):
             self.heavy = None
             self.progress.finish()
         if on_ok:
-            on_ok(result)
+            try:
+                on_ok(result)
+            except Exception as e:  # noqa: BLE001  (ошибка в обработчике результата не должна ломать окно)
+                self.on_unhandled(core.friendly_error(e), traceback.format_exc())
 
     def _task_fail(self, msg, raw, silent, on_fail, progress):
         if progress:
@@ -286,7 +311,10 @@ class Main(QMainWindow):
         else:
             self.log(raw)
         if on_fail:
-            on_fail(msg)
+            try:
+                on_fail(msg)
+            except Exception as e:  # noqa: BLE001
+                self.on_unhandled(core.friendly_error(e), traceback.format_exc())
         elif raw != "cancelled":
             if silent:
                 self.dock.say(msg)
@@ -337,10 +365,13 @@ class Main(QMainWindow):
         except Exception as e:  # noqa: BLE001
             self.log(f"{type(e).__name__}: {e}")
             return self.show_error(core.friendly_error(e))
+        inst.launches += 1
+        inst.save()
+        self._award_achievements()
         self.proc, self.run_inst = proc, inst
         self.stopped, self.run_start = False, time.time()
         self.tail.clear()
-        self.reader = LogReader(proc)
+        self.reader = keep_thread(LogReader(proc))
         self.reader.line.connect(self._on_game_line)
         self.reader.ended.connect(self._on_game_end)
         self.reader.start()
@@ -402,19 +433,89 @@ class Main(QMainWindow):
             self.open_instance(inst)
 
     def create_from_preset(self, preset):
+        d = PresetDialog(preset, self.cfg, self)
+        if not d.exec():
+            return
+        v = d.values()
+
         def job(t):
-            return core.create_from_preset(preset, t.callbacks(), t.status.emit, lambda: t.cancelled)
+            return core.create_from_preset(preset, t.callbacks(), t.status.emit, lambda: t.cancelled,
+                                           mc=v["mc"], loader=v["loader"], name=v["name"], ram=v["ram"],
+                                           precheck=v["precheck"])
 
         def done(res):
             inst, failed = res
+            core.log_event(self.cfg, f"Создан инстанс «{inst.name}» из пресета")
+            core.save_config(self.cfg)
             self._open_created(inst.name)
-            self.toast(f"Готово: «{inst.name}» ({inst.mc_version}). Нажмите «Играть».")
+            self._award_achievements("preset")
+            self.toast(f"Готово: «{inst.name}» ({inst.mc_version}, {inst.loader}). Нажмите «Играть».")
             if failed:
-                self.info("Часть модов не поставилась",
-                          f"Для версии {inst.mc_version} пока нет: {', '.join(failed)}.\n"
+                self.info("Часть не поставилась",
+                          f"Для {inst.mc_version} не поставилось: {', '.join(failed)}.\n"
                           "Остальное установлено, инстанс готов к запуску.")
 
-        self.run_task(job, done, title=f"Создаю «{preset['name']}»", progress=True)
+        self.run_task(job, done, title=f"Создаю «{v['name']}»", progress=True)
+
+    # ------------------------------------------------------------------ обновления и смена версии
+    def show_report(self, title, lines):
+        TextDialog(title, "\n".join(lines), self).exec()
+
+    def apply_updates(self, inst, items, after=None):
+        def job(t):
+            return core.apply_updates(inst, items, t.status.emit, lambda: t.cancelled)
+
+        def done(rep):
+            lines = [f"Обновлено: {len(rep['updated'])}"] + [f"  • {t}: {o or '?'} → {n}" for t, o, n in rep["updated"]]
+            if rep["failed"]:
+                lines += ["", f"Не получилось: {len(rep['failed'])} (старые файлы на месте)"]
+                lines += [f"  • {t}: {why}" for t, why in rep["failed"]]
+            if after:
+                after(rep)
+            self.toast(f"Обновлено: {len(rep['updated'])}" + (f", ошибок: {len(rep['failed'])}" if rep["failed"] else ""))
+            if rep["failed"] or len(rep["updated"]) > 1:
+                self.show_report("Итоги обновления", lines)
+
+        self.run_task(job, done, title="Обновляю моды", progress=True)
+
+    def change_version(self, inst):
+        d = VersionChangeDialog(inst, self)
+        if not d.exec():
+            return
+        v = d.values()
+
+        def planned(plan):
+            pd = VersionPlanDialog(plan, self)
+            if not pd.exec():
+                return self.toast("Смена версии отменена, ничего не изменено")
+            actions = pd.actions()
+
+            def job(t):
+                return core.apply_version_change(inst, plan, actions, t.callbacks(), t.status.emit,
+                                                 lambda: t.cancelled, backup=v["backup"])
+
+            def done(rep):
+                self.reload()
+                fresh = self.find(inst.name)
+                if fresh and self.stack.currentIndex() == PAGE_INSTANCE:
+                    self.inst_page.set_instance(fresh)
+                lines = [f"Теперь: Minecraft {inst.mc_version}, {inst.loader}", "",
+                         f"Перенесено с обновлением: {len(rep['updated'])}"]
+                lines += [f"  • {t}: {o or '?'} → {n}" for t, o, n in rep["updated"]]
+                for key, name in (("disabled", "Выключено (не нашлось под новую версию)"), ("deleted", "Удалено")):
+                    if rep[key]:
+                        lines += ["", f"{name}: {len(rep[key])}"] + [f"  • {t}" for t in rep[key]]
+                if rep["failed"]:
+                    lines += ["", "Не скачалось, выключено:"] + [f"  • {t}: {why}" for t, why in rep["failed"]]
+                if rep["untracked"]:
+                    lines += ["", f"Добавлены вручную ({len(rep['untracked'])}): проверьте сами:"] + [f"  • {f}" for f in rep["untracked"]]
+                self.toast(f"Версия изменена: {inst.mc_version} · {inst.loader}")
+                self.show_report("Смена версии завершена", lines)
+
+            self.run_task(job, done, title=f"Меняю версию на {plan['mc']}", progress=True)
+
+        self.run_task(lambda t: core.plan_version_change(inst, v["mc"], v["loader"]), planned,
+                      title="Проверяю моды под новую версию", progress=True)
 
     def install_modpack(self, pid, title):
         def done(inst):
@@ -479,6 +580,70 @@ class Main(QMainWindow):
                 self.import_preset(p)
 
     # ------------------------------------------------------------------ действия над инстансом
+    def toggle_pin(self, inst):
+        inst.pinned = not inst.pinned
+        inst.save()
+        self.reload()
+
+    def open_profile(self):
+        ProfileDialog(self, self).exec()
+
+    def _award_achievements(self, extra=None):
+        earned = set(core.earned_achievements(self.cfg, self.instances))
+        if extra:
+            earned.add(extra)
+        new = earned - set(self.cfg.get("achievements") or [])
+        if new:
+            self.cfg["achievements"] = sorted(earned)
+            titles = {k: t for k, t, _ in core.ACHIEVEMENTS}
+            for key in sorted(new):
+                self.toast(f"🏆 Достижение: {titles.get(key, key)}")
+                core.log_event(self.cfg, f"Достижение: {titles.get(key, key)}")
+            core.save_config(self.cfg)
+
+    def _check_launcher_update(self):
+        if not self.cfg.get("update_check", True):
+            return
+        if time.time() < float(self.cfg.get("update_dismissed_until") or 0):
+            return
+        def done(info):
+            if not info:
+                return
+            box = QMessageBox(self)
+            box.setWindowTitle("Обновление OpenLauncher")
+            box.setText(f"Доступно обновление {info['version']} (у вас {core.__version__}).")
+            b_up = box.addButton("Обновить", QMessageBox.AcceptRole)
+            box.addButton("Позже", QMessageBox.RejectRole)
+            box.exec()
+            if box.clickedButton() is b_up:
+                if info.get("asset_url") and sys.platform == "win32":
+                    self.run_task(lambda t: core.download_launcher_update(info),
+                                  lambda path: (self.toast(f"Обновление скачано: {path}. Закройте лаунчер и запустите новый файл."),
+                                                QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))),
+                                  title="Скачиваю обновление", progress=True)
+                elif info.get("url"):
+                    QDesktopServices.openUrl(QUrl(info["url"]))
+            else:
+                self.cfg["update_dismissed_until"] = time.time() + 86400
+                core.save_config(self.cfg)
+        self.run_task(lambda t: core.check_launcher_update(), done, silent=True)
+
+    def import_other_launcher(self):
+        def found(candidates):
+            d = ImportDialog(candidates, self)
+            if not d.exec() or not d.selected():
+                return
+            info = d.selected()
+            def done(inst):
+                core.log_event(self.cfg, f"Импортирована сборка «{inst.name}» из {info['source']}")
+                core.save_config(self.cfg)
+                self._open_created(inst.name)
+                self._award_achievements("imported")
+                self.toast(f"Импортировано: «{inst.name}». Нажмите «Играть»: игра и загрузчик скачаются сами.")
+            self.run_task(lambda t: core.import_instance_folder(info, t.status.emit, lambda: t.cancelled),
+                          done, title=f"Импортирую «{info['name']}»", progress=True)
+        self.run_task(lambda t: core.find_import_candidates(), found, title="Ищу сборки других лаунчеров")
+
     def instance_menu(self, inst, pos):
         m = QMenu(self)
         m.addAction("Открыть", lambda: self.open_instance(inst))
@@ -486,6 +651,7 @@ class Main(QMainWindow):
         m.addSeparator()
         m.addAction("Переименовать…", lambda: self.rename_instance(inst))
         m.addAction("Сделать копию", lambda: self.duplicate_instance(inst))
+        m.addAction("Открепить" if inst.pinned else "Закрепить", lambda: self.toggle_pin(inst))
         m.addAction("Открыть папку", lambda: self.open_sub(inst, ""))
         m.addSeparator()
         m.addAction("Удалить…", lambda: self.delete_instance(inst))
@@ -559,12 +725,46 @@ class Main(QMainWindow):
         self.home.refresh()
 
 
+_guard_busy = False
+
+
+def install_crash_guard(get_window):
+    """Ни одного голого traceback: ошибка пишется в файл и показывается окном, лаунчер живёт дальше.
+    В сборке без консоли (--noconsole) sys.stderr равен None, и без этого первая же ошибка в слоте убивает окно."""
+    for name in ("stdout", "stderr"):
+        if getattr(sys, name) is None:
+            setattr(sys, name, open(os.devnull, "w"))
+
+    def handle(exc_type, exc, tb):
+        global _guard_busy
+        text = "".join(traceback.format_exception(exc_type, exc, tb))
+        try:
+            with open(core.ERROR_LOG, "a", encoding="utf-8") as f:
+                f.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n{text}\n")
+        except Exception:  # noqa: BLE001
+            pass
+        w = get_window()
+        if w is not None and not _guard_busy:
+            _guard_busy = True
+            try:
+                w.on_unhandled(core.friendly_error(exc), text)
+            finally:
+                _guard_busy = False
+
+    sys.excepthook = handle
+    threading.excepthook = lambda args: handle(args.exc_type, args.exc_value, args.exc_traceback)
+
+
 def main():
     qa = QApplication(sys.argv)
     qa.setApplicationName(core.APP_NAME)
     qa.setWindowIcon(theme.make_app_icon())
     qa.setStyleSheet(theme.build_style(core.load_config()))
+    qa.aboutToQuit.connect(shutdown_threads)
+    holder = []
+    install_crash_guard(lambda: holder[0] if holder else None)
     w = Main()
+    holder.append(w)
     w.show()
     sys.exit(qa.exec())
 
