@@ -173,6 +173,24 @@ cf = _pl.Path(_tmp) / "CFPack"
 (cf / "minecraftinstance.json").write_text(json.dumps(
     {"name": "CFPack", "gameVersion": "1.20.1", "baseModLoader": {"name": "neoforge-47"}}))
 check("импорт: CurseForge опознан", core.describe_import_folder(cf)["loader"] == "NeoForge")
+_rel = core.parse_release({"tag_name": "v9.9.9", "html_url": "u", "body": "notes", "assets": [
+    {"name": "OpenLauncher-Windows.exe", "browser_download_url": "a", "size": 3},
+    {"name": "OpenLauncher-Windows-portable.zip", "browser_download_url": "b", "size": 4}]})
+check("автообновление: портативный zip важнее exe",
+      _rel["asset_name"].endswith("portable.zip") and _rel["notes"] == "notes")
+_inst = _pl.Path(_tmp) / "portable"
+(_inst / "app").mkdir(parents=True)
+(_inst / "app" / "core.py").write_text("old")
+_upd = _pl.Path(_tmp) / "upd.zip"
+with zipfile.ZipFile(_upd, "w") as _z:
+    _z.writestr("OpenLauncher/app/core.py", "new")
+    _z.writestr("OpenLauncher/README.txt", "hi")
+    _z.writestr("OpenLauncher/OpenLauncher.exe", "must-not-touch")
+check("автообновление: zip ставится поверх с бэкапом, exe не трогается",
+      core.apply_portable_update(_upd, _inst) == 2
+      and (_inst / "app" / "core.py").read_text() == "new"
+      and (_inst / "app-backup" / "core.py").read_text() == "old"
+      and not (_inst / "OpenLauncher.exe").exists())
 check("автообновление: новая версия видна, старая нет",
       core.parse_release({"tag_name": "v9.9.9", "html_url": "u", "assets": [
           {"name": "OpenLauncher-Windows.exe", "browser_download_url": "a", "size": 3}]})["version"] == "9.9.9"

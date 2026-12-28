@@ -6,6 +6,7 @@ import threading
 import time
 import traceback
 from collections import deque
+from pathlib import Path
 
 from PySide6.QtCore import QUrl
 from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
@@ -611,12 +612,23 @@ class Main(QMainWindow):
                 return
             box = QMessageBox(self)
             box.setWindowTitle("Обновление OpenLauncher")
-            box.setText(f"Доступно обновление {info['version']} (у вас {core.__version__}).")
+            text = f"Доступна версия {info['version']} (у вас {core.__version__}). Обновить сейчас?"
+            if info.get("notes"):
+                text += f"\n\n{info['notes']}"
+            box.setText(text)
             b_up = box.addButton("Обновить", QMessageBox.AcceptRole)
             box.addButton("Позже", QMessageBox.RejectRole)
             box.exec()
             if box.clickedButton() is b_up:
-                if info.get("asset_url") and sys.platform == "win32":
+                install = core.portable_install_dir()
+                if info.get("asset_url") and install is not None \
+                        and info["asset_name"].lower().endswith(".zip"):
+                    def work(t):
+                        path = core.download_launcher_update(info)
+                        return core.apply_portable_update(path, install)
+                    self.run_task(work, self._update_installed,
+                                  title=f"Обновляю до {info['version']}", progress=True)
+                elif info.get("asset_url") and sys.platform == "win32":
                     self.run_task(lambda t: core.download_launcher_update(info),
                                   lambda path: (self.toast(f"Обновление скачано: {path}. Закройте лаунчер и запустите новый файл."),
                                                 QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))),
@@ -626,6 +638,21 @@ class Main(QMainWindow):
             else:
                 self.cfg["update_dismissed_until"] = time.time() + 86400
                 core.save_config(self.cfg)
+
+    def _update_installed(self, count):
+        box = QMessageBox(self)
+        box.setWindowTitle("Обновление готово")
+        box.setText(f"Обновление установлено ({count} файлов). Перезапустить лаунчер сейчас?")
+        b_yes = box.addButton("Перезапустить", QMessageBox.AcceptRole)
+        box.addButton("Позже", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is b_yes:
+            import subprocess
+            env = dict(os.environ)
+            env.pop("OPENLAUNCHER_STARTED", None)
+            subprocess.Popen([sys.executable], cwd=str(Path(sys.executable).parent),
+                             env=env, close_fds=True)
+            QApplication.instance().quit()
         self.run_task(lambda t: core.check_launcher_update(), done, silent=True)
 
     def import_other_launcher(self):

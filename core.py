@@ -19,7 +19,7 @@ import minecraft_launcher_lib as mll
 import requests
 
 APP_NAME = "OpenLauncher"
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 UA = f"{APP_NAME}/{__version__} (personal project)"
 
 DATA_DIR = Path.home() / ".openlauncher"
@@ -1170,11 +1170,65 @@ def parse_release(data: dict) -> dict | None:
     tag = str(data.get("tag_name") or "")
     if _version_tuple(tag) <= _version_tuple(__version__):
         return None
-    asset = next((a for a in data.get("assets", [])
-                  if str(a.get("name", "")).lower().endswith(".exe")), None)
+    assets = data.get("assets", [])
+    # Портативный zip важнее exe: он ставится сам, без браузера и ручной замены.
+    asset = next((a for a in assets
+                  if "portable" in str(a.get("name", "")).lower()
+                  and str(a.get("name", "")).lower().endswith(".zip")), None)
+    if asset is None:
+        asset = next((a for a in assets
+                      if str(a.get("name", "")).lower().endswith(".exe")), None)
     return {"version": tag.lstrip("v"), "url": data.get("html_url", ""),
+            "notes": str(data.get("body") or "").strip()[:600],
             "asset_url": (asset or {}).get("browser_download_url", ""),
             "asset_name": (asset or {}).get("name", ""), "size": (asset or {}).get("size", 0)}
+
+
+def portable_install_dir() -> Path | None:
+    """Папка портативной сборки (рядом OpenLauncher.exe и app/), иначе None."""
+    exe_dir = Path(sys.executable).resolve().parent
+    if (exe_dir / "app" / "core.py").is_file() and (exe_dir / "Lib" / "site-packages").is_dir():
+        return exe_dir
+    return None
+
+
+def apply_portable_update(zip_path: str | Path, install_dir: str | Path) -> int:
+    """Ставит обновление из портативного zip поверх текущей папки, с бэкапом app/.
+
+    Runtime (подписанный exe и DLL) не трогаем: он одинаковый и занят процессом.
+    Обновляются только app/ и README.txt. Возвращает число заменённых файлов.
+    """
+    install = Path(install_dir)
+    with zipfile.ZipFile(zip_path) as z:
+        names = z.namelist()
+        # Корень внутри zip может быть OpenLauncher/ или сразу app/.
+        prefix = "OpenLauncher/" if any(n.startswith("OpenLauncher/app/") for n in names) else ""
+        wanted = [n for n in names
+                  if n.startswith(prefix + "app/") and not n.endswith("/")
+                  or n == prefix + "README.txt"]
+        if not any(n == prefix + "app/core.py" for n in wanted):
+            raise BadResponse("В архиве обновления нет папки app, файл не тот.")
+        for n in wanted:  # защита от zip-slip
+            rel = n[len(prefix):]
+            if rel.startswith("/") or ".." in Path(rel).parts:
+                raise BadResponse("Архив обновления повреждён (плохой путь внутри).")
+        backup = install / "app-backup"
+        if (install / "app").is_dir():
+            shutil.rmtree(backup, ignore_errors=True)
+            shutil.copytree(install / "app", backup)
+        try:
+            count = 0
+            for n in wanted:
+                dest = install / n[len(prefix):]
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(z.read(n))
+                count += 1
+        except BaseException:
+            if backup.is_dir():  # откат, чтобы лаунчер не остался наполовину новым
+                shutil.rmtree(install / "app", ignore_errors=True)
+                shutil.copytree(backup, install / "app")
+            raise
+    return count
 
 
 def check_launcher_update() -> dict | None:
